@@ -124,12 +124,12 @@ static int ctr_sun_face(const CtrSun *sun, const G3dGeom *g, const G3dPoly *p)
 {
     const u32 *index=g->idx+p->first;
     const G3dVertex *a=g->verts+index[0], *b=g->verts+index[1], *c=g->verts+index[2];
-    if (!a->ctr_perspective || !b->ctr_perspective || !c->ctr_perspective ||
+    if (a->ctr_perspective!=1 || b->ctr_perspective!=1 || c->ctr_perspective!=1 ||
         a->w<=0 || b->w<=0 || c->w<=0 ||
         (a->w==b->w && a->w==c->w)) return 0;
     if (p->count==4) {
         const G3dVertex *d=g->verts+index[3];
-        if (!d->ctr_perspective || d->w<=0) return 0;
+        if (d->ctr_perspective!=1 || d->w<=0) return 0;
     }
     float u=(float)b->x-a->x, v=(float)b->y-a->y, w=(float)a->w-b->w;
     float r=(float)c->x-a->x, s=(float)c->y-a->y, t=(float)a->w-c->w;

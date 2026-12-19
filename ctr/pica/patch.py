@@ -46,6 +46,7 @@ mark = "    t->highlight = (d3 >> 1) & 1u;"
 assert s.count(mark)==1
 s=s.replace(mark, mark + """
     CTR_END(METRIC_VIEW,view_start);
+    ctr_weather_swap(ctr_views);
     const unsigned long long sort_start=CTR_START();""")
 s=s.replace(sort,sort+"\n    CTR_END(METRIC_SORT,sort_start);")
 start = s.index("        if (ctr_views == 2) {")
@@ -73,6 +74,7 @@ s = s.replace('    render_frame();\n    g_hw.frames++;',
               '''    unsigned long long begin = CTR_START();
     render_frame();
     ctr_battler_reset();
+    ctr_sheet_count=0;
 #ifdef CTR_SCENERY
     ctr_scenery_finish(pica_pending!=0);
 #endif

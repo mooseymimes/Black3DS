@@ -65,7 +65,7 @@ static void ctr_sprite_quad(const G3dVertex *src,unsigned flip,unsigned base,uns
         const float w=v->w*(1.f/4096);
         out[k]=(PicaVertex){v->x*(1.f/4096),v->y*(1.f/4096),
             ((float)v->z-(float)v->w)*(1.f/8192),w,v->s*du,1.f-v->t*dv,
-            shift ? shift*w : (stereo && v->ctr_perspective && v->w>0 ? 1.f : 0.f),
+            shift ? shift*w : (stereo && v->ctr_perspective==1 && v->w>0 ? 1.f : 0.f),
             v->r,v->g,v->b,alpha};
     }
     c->epoch=ctr_sprint_quads.epoch;
@@ -140,7 +140,7 @@ static unsigned ctr_quad_stream(const G3dGeom *g,unsigned i,int wide,int crop,in
                 const G3dVertex *v=src+(k^((k&2) ? flip : 0));
                 out[k]=(PicaVertex){v->x*(1.f/4096),v->y*(1.f/4096),
                      ((float)v->z-(float)v->w)*(1.f/8192),v->w*(1.f/4096),
-                     v->s*du,1.f-v->t*dv,stereo && v->ctr_perspective && v->w>0 ? 1.f : 0.f,
+                     v->s*du,1.f-v->t*dv,stereo && v->ctr_perspective==1 && v->w>0 ? 1.f : 0.f,
                      v->r,v->g,v->b,alpha};
             }
         }

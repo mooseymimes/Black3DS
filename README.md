@@ -7,10 +7,11 @@ Black3DS brings a native ARM11 build of Pokémon Black to Nintendo 3DS using the
 - **Save Cards** gives three adventures independent save files. Each card shows trainer details, badges, progress and party information.
 - **Save transfers** move a complete save between two nearby systems. The sender swipes up and both players confirm the transfer.
 - **Battle depth** keeps the player's side at its original depth, increases the distance to the opponent and keeps dialogue and health bars at screen depth.
+- **Widescreen effects** let rain, sunlight and other battle particles reach the sides of the top screen. Field weather keeps its original texture scale and scrolling speed. Supported moves draw their scrolling backgrounds across the wide view.
 - **Battle Lab** supports solo and local battles. Its CPU options are Easy, Original, Smart, Hard and Expert.
 - **HOME handling** prepares a 2D preview and releases cached read-only game files before suspension. It reopens the active files before gameplay resumes.
 
-**Known issue** — HOME Menu crashes have occurred on hardware. The latest suspension change is experimental. Save before testing. To exit without suspending, finish an in-game save and hold **START + SELECT** for two seconds.
+**Hardware checks** — This version changes how the 3DS samples the battle horizon to address small dark specks. The emulator did not reproduce the reported dots. The horizon change and the previous HOME Menu crash fix still need hardware confirmation. Save before testing HOME. To exit directly, finish an in-game save and hold **START + SELECT** for two seconds.
 
 ## Build locally
 
@@ -37,6 +38,8 @@ JOBS=6 bash build.sh
 
 Each run creates a fresh directory below `BLACK_BUILD` and prints the path to `port/Black3DS-Cards-SD.zip`. Keep all generated output private. It includes extracted game files and a game-specific executable.
 
+With `EIDOS_SOURCE` set, run `python3 -B ctr/wide/tests/run.py` to check stereo projection, weather sprites and scrolling backgrounds on Linux or WSL. These tests use synthetic scenes and need no cartridge data.
+
 ## Install and play
 
 1. Back up the entire `/3ds/Black3DS/saves/` folder, including the `trades/` subfolder, before updating.
@@ -45,6 +48,8 @@ Each run creates a fresh directory below `BLACK_BUILD` and prints the path to `p
 4. Select **Save Cards / New Game**. Use left and right or tap a card. Press **A** to play and use **X → Save** in-game to record progress. File 01 keeps the legacy save. **X** on a card opens the delete prompt. Hold **A** for one second to confirm.
 
 In the field press **X**, then **Y** for Graphics or **R** for Difficulty. The 3D slider controls depth. **L + R + X** switches between widescreen and 4:3.
+
+Use **Screen → Wide** for the new effects. Scenes that depend on a flat backdrop, a display capture or a complex screen mask can still use 4:3. The lower screen keeps its normal layout.
 
 | Main game difficulty | How it plays |
 | --- | --- |

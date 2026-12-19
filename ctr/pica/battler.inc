@@ -4,6 +4,36 @@
  * matrix for the ground shadow, which already receives normal parallax. */
 #include "overlay.h"
 
+/* The outdoor battle floor maps just the second repeat of a 64px
+ * gradient. Its far edge lands exactly at T=64. If the rasterizer
+ * interpolates even slightly below that, repeat samples the darkest
+ * row instead of the pale horizon. Use local T and clamp vertically.
+ * Sky and cloud strips keep their real horizontal scrolling/repeat.
+ * Only change a complete, recognized single-period material run. */
+static int ctr_horizon_band(const G3dGeom *g, unsigned first)
+{
+    const G3dPoly *p=&g->polys[first];
+    unsigned kind=p->teximage>>16;
+    unsigned attr=p->attr & ~1u;
+    int floor=kind==0x51b3 && attr==0x081f0080;
+    int sky=(kind==0x11c3 || kind==0x31c3) && attr==0x081f0080;
+    int cloud=kind==0x19c3 && (attr&0xffffff)==0x1f0080 && (attr>>24)>=59;
+    if ((!floor && !sky && !cloud) ||
+        !bw_overlay_is_loaded(93) || !bw_overlay_is_loaded(94)) return 0;
+    int low=floor ? 64*16 : 0;
+    int edge=0;
+    for (unsigned i=first;i<g->n_polys;++i) {
+        const G3dPoly *q=&g->polys[i];
+        if (q->teximage!=p->teximage || q->attr!=p->attr || q->pltt_base!=p->pltt_base) break;
+        for (unsigned j=0;j<q->count;++j) {
+            const G3dVertex *v=g->verts+g->idx[q->first+j];
+            if (v->ctr_perspective!=1 || v->t<low || v->t>low+64*16) return 0;
+            if (v->t==low) edge=1;
+        }
+    }
+    return floor ? (edge ? 2 : 0) : 1;
+}
+
 typedef struct CtrBattler {
     unsigned key;
     int w;

@@ -18,5 +18,11 @@ void ctr_keep_eye(G3dTarget *t, int right);
 void ctr_unpack_eye(G3dTarget *t, const unsigned char *abgr, int right);
 void ctr_compose_eye(const G2dFrameDesc *desc, const u8 *output, u32 brightness);
 void ctr_present_eye(const u8 *top);
+int ctr_bgfx_active(void);
+int ctr_weather_active(void);
+int ctr_weather_sprite(unsigned dc, unsigned attr2);
+void ctr_weather_begin(void);
+void ctr_weather_canvas(const u8 *pixels, unsigned w, unsigned h,
+                        unsigned a, unsigned b, unsigned c, const G2dPalette *pal);
 
 #endif

@@ -140,7 +140,8 @@ static int ctr_clear_tiles(const PicaTileLayer *p)
 
 static int ctr_field_screen(u8 *top,u8 *bottom)
 {
-    if (!ctr_scene_wide() || g_gpu_export || g_bg_only || g_shift_x ||
+    if (!ctr_scene_wide() || ctr_bgfx_active() || ctr_weather_active() ||
+        g_gpu_export || g_bg_only || g_shift_x ||
         g_shift_y || g_obj_dx || g_obj_dy || g_hide_main_bgs || g_zero_out) return 0;
     G2dHwState hw;
     g2d_hw_state_from_dsmem(&hw);

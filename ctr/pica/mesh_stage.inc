@@ -30,7 +30,7 @@ static void __attribute__((noinline)) ctr_compact_vertices(
         u32 color;
         memcpy(&color,&v->r,sizeof color);
         ctr_pack_point(out,v,(color&0xffffffu)|(alpha<<24),
-                       stereo && v->ctr_perspective && v->w>0,&r);
+                       stereo && v->ctr_perspective==1 && v->w>0,&r);
     }
     *range=r;
 }
@@ -67,7 +67,7 @@ static void __attribute__((noinline)) ctr_plain_vertices(
         out->w=w*(1.f/4096);
         out->u=s*du;
         out->v=1.f-t*dv;
-        out->right_x=stereo && v->ctr_perspective && v->w>0 ? 1.f : 0.f;
+        out->right_x=stereo && v->ctr_perspective==1 && v->w>0 ? 1.f : 0.f;
         memcpy(&out->r,&color,sizeof color);
     }
 }

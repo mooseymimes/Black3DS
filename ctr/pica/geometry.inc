@@ -4,6 +4,7 @@
 #include "telemetry.h"
 #include "system/tempo.h"
 #include "pica/battler.inc"
+#include "wide/effects.inc"
 #include "pica/cull.inc"
 #include "pica/light.inc"
 #include "pica/field_fx.inc"
@@ -116,16 +117,19 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
         const unsigned start=end, fx_first=used;
         unsigned base=used;
         const u8 *table=G3D_ATTR_MODE(a)==2 && !t->highlight ? t->toon : NULL;
-        const int crop=t->width==320 && !g->verts[g->idx[p.first]].ctr_perspective;
+        const unsigned projection=g->verts[g->idx[p.first]].ctr_perspective;
+        const int crop=t->width==320 && !projection;
+        const int band=views && tex && tex->height==64 && projection==1 ?
+                       ctr_horizon_band(g,i) : 0;
         const CtrBattler *actor=crop && ctr_battler_ready ? ctr_battler_find(&p) : NULL;
         const float shift=actor ? actor->shift : 0;
         u64 fx_hash=g_lookup_hash;
         const u8 *rgba=tex ? tex->rgba : NULL;
-        if (tex && fx.active && !crop) rgba=ctr_field_fx_texture(&fx,&p,tex,&fx_hash);
-        const int world=tex && ctr_sun_material(&sun,&p,crop);
+        if (tex && fx.active && !crop && projection!=2) rgba=ctr_field_fx_texture(&fx,&p,tex,&fx_hash);
+        const int world=tex && projection!=2 && ctr_sun_material(&sun,&p,crop);
         const int lit=world && sun.level && rgba==tex->rgba;
         const int haze=world && sun.haze_scale && (a&0x8000u);
-        unsigned match=(effects || (CTR_TEMPO_ACTIVE && haze)) && !crop && tex && rgba==tex->rgba &&
+        unsigned match=(effects || (CTR_TEMPO_ACTIVE && haze)) && !crop && projection!=2 && tex && rgba==tex->rgba &&
             tex->width<=128 && tex->height<=128 && !(a&0x4030) ?
             ctr_bump_match(tex,fx_hash) : 0;
         /* Crossed tree cards can turn exactly face-on. A lighting normal
@@ -155,7 +159,7 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
         if (billboard) i=billboard;
         else
 #endif
-        if (!lit && !haze && !surface && !shift && !table && limit==g->n_verts) {
+        if (!lit && !haze && !surface && !shift && !table && band!=2 && limit==g->n_verts) {
 #ifdef CTR_RIGID
             if (resident && !crop && alpha==31 && (!tex || rgba==tex->rgba))
                 rigid=ctr_rigid_stage(g,&i,buffer,elements,&end,du,dv,views==2,move);
@@ -203,13 +207,14 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
                 const G3dVertex *v=&g->verts[idx];
                 elements[end++]=used;
                 const u8 *rgb=table ? table+(v->r>>3)*3 : NULL;
-                const unsigned stereo=views==2 && v->ctr_perspective && v->w>0;
-                const unsigned opacity=haze && (light || (scenery_haze && v->ctr_perspective && v->w>0))
+                const unsigned stereo=views==2 && v->ctr_perspective==1 && v->w>0;
+                const unsigned opacity=haze && (light || (scenery_haze && v->ctr_perspective==1 && v->w>0))
                     ? ctr_transmittance(&sun,v->w) : alpha;
                 if (packed) {
                     u32 color=rgb ? rgb[0]|(rgb[1]<<8)|(rgb[2]<<16)
                                   : v->r|(v->g<<8)|(v->b<<16);
                     ctr_pack_point(packed+used++,v,color|(opacity<<24),stereo,&range);
+                    if (band==2) packed[used-1].t-=64*16;
                     continue;
                 }
                 PicaVertex *o=&buffer[used++];
@@ -219,7 +224,7 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
                 o->right_x=shift ? shift*o->w : stereo;
                 o->z=((float)v->z-(float)v->w)*(1.f/8192);
                 o->u=v->s*du;
-                o->v=1.f-v->t*dv;
+                o->v=1.f-(v->t-(band==2 ? 64*16 : 0))*dv;
                 o->r=rgb?rgb[0]:v->r;
                 o->g=rgb?rgb[1]:v->g;
                 o->b=rgb?rgb[2]:v->b;
@@ -234,7 +239,7 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
          * the output scissor distinguishes flat actors from screen UI. */
         int layer=haze ? CTR_HAZE_BATCH : shift ? PICA_BILLBOARD : actor ? PICA_WORLD : crop;
         if (!pica_surface_batch(rgba,tex?tex->width:0,tex?tex->height:0,
-                        fx_hash,(p.teximage>>16)&15,a,start,end-start,
+                        fx_hash,(p.teximage>>16)&(band ? 5 : 15),a,start,end-start,
                         layer,bump,style)) {
             return 0;
         }

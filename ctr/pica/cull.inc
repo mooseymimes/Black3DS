@@ -5,7 +5,7 @@
 static inline unsigned ctr_outside(const G3dVertex *v)
 {
     s32 w=v->w;
-    if (!v->ctr_perspective || w<=0 || w>0x3fffffff) return 0;
+    if (v->ctr_perspective!=1 || w<=0 || w>0x3fffffff) return 0;
     s32 x=w+(w>>2)+(w>>5)+128;
     s32 y=w+(w>>6)+128;
     return (v->x < -x) | ((v->x > x)<<1) |

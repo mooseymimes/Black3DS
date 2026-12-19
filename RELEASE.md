@@ -1,14 +1,15 @@
-## Black3DS Save Cards · v0.1.0-rc.1
+## Black3DS Save Cards · v0.1.0-rc.2
 
 **Source-only prerelease.** Download the source archive and follow the README to build your own SD package on Linux or WSL. You need an English IRBO cartridge dump, a compatible Eidos checkout, Aletheia sources and devkitPro. Hard AI source and table generators are included. Game content and the playable executable stay on your machine.
 
-### Highlights
+### Widescreen changes since rc.1
 
-- Three independent save cards with trainer and party previews, a new game option and hold-to-delete confirmation.
-- Swipe a saved card up to move a complete adventure over local wireless. Both players confirm the code. The sender retires its copy after delivery. Interrupted transfers can be retried on the original two systems.
-- Extra stereo separation toward the opponent and background. The player's depth stays unchanged in normal battle views, with both health bars and the dialogue fixed at screen depth.
-- Original, Smart, Hard and Expert in the main game. Battle Lab adds Easy for practice. All levels are included.
-- HOME suspension releases cached read-only game archives and restores active readers before gameplay continues. The suspended preview is in 2D.
+- Rain, sunlight and other battle particles can cross the original screen edges. Health bars and text stay in place.
+- Field weather extends into both sides of the wide view. Scrolling textures keep their scale and speed, and sprites can appear beyond the original frame.
+- Supported moves can draw their scrolling background across the full width. Message panels retain their normal size.
+- The battle horizon now uses vertical texture clamping to address dark specks. Clouds still scroll horizontally.
+
+This version keeps the three save cards, swipe-to-send local transfers, stereo depth adjustments and HOME handling. Original, Smart, Hard and Expert remain available in the main game. Battle Lab also offers Easy.
 
 ### Before you update
 
@@ -16,6 +17,8 @@ Back up the complete `3ds/Black3DS/saves/` directory, including pending transfer
 
 ### Verification and limitations
 
-A clean local build regenerated the game-specific data and reproduced the tested executable byte for byte. Nine simulated suspend and resume cycles passed. The transfer protocol passed paired tests with simulated wireless faults.
+A clean source build reproduced the executable installed on both test consoles byte for byte. Emulator captures showed the extended battle and field weather. Host tests covered stereo projection, weather sprite handling and scrolling backgrounds.
+
+The emulator did not reproduce the dark dots reported on a physical 3DS. The horizon change still needs hardware confirmation. Flat scenes, display captures and some transitions can still use 4:3.
 
 Previous builds could crash inside HOME Menu. The new file-handling change needs confirmation on hardware. Save your progress before trying HOME. Hold **START + SELECT** for two seconds after saving to exit directly.

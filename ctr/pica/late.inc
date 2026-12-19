@@ -71,7 +71,7 @@ static void ctr_late_finish(void)
             *out=(PicaVertex){v.x*(1.f/4096),v.y*(1.f/4096),
                              ((float)v.z-(float)v.w)*(1.f/8192),v.w*(1.f/4096),
                              v.s*s->du,1.f-v.t*s->dv,
-                             s->stereo && v.perspective && v.w>0 ? 1.f : 0.f,
+                             s->stereo && v.perspective==1 && v.w>0 ? 1.f : 0.f,
                              v.r,v.g,v.b,s->alpha};
         }
     }

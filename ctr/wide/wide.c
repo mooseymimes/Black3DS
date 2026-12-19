@@ -14,6 +14,9 @@ int eidos3ds_wide = 1;
 enum { W = G3D_SCREEN_W, H = G3D_SCREEN_H, B = CTR_BORDER, SIDES = 2 * B };
 enum { STYLE_AUTO, STYLE_POP_OUT, STYLE_SINK_IN, STYLE_OFF };
 
+#include "weather.inc"
+#include "weather_obj.inc"
+
 /* One depth/edge/fog target shared by both passes. Keep only the additional
  * colour data until the 2D compositor consumes it, even on a held 3D frame. */
 static u8 right_frame[H * W * 4];
@@ -158,7 +161,7 @@ int ctr_view_finish(const CtrViewStats *s)
 
 static s32 eye_offset(const G3dVertex *v)
 {
-    if (!v->ctr_perspective || !gain || v->w <= 0) return 0;
+    if (v->ctr_perspective!=1 || !gain || v->w <= 0) return 0;
     s64 offset = projection - v->w;
     if (pivot && v->w > pivot) offset += pivot - v->w;
     s64 delta = offset * gain / 65536;
@@ -255,6 +258,8 @@ static void compose(G2dFrameDesc *desc, u8 *out, u32 width, u32 mb)
     }
 }
 
+#include "bgfx.inc"
+
 /* In an unblended BG0-only span a nonzero GX alpha selects the GX color.
  * Otherwise palette entry zero is visible. Write directly at LCD stride,
  * avoiding both the general layer walk and the following row shuffle. */
@@ -299,7 +304,9 @@ void ctr_compose_eye(const G2dFrameDesc *desc, const u8 *output, u32 brightness)
 
     G2dLayer3d layer = *desc->g3d;
     const G2dBlend *bl = desc->blend;
-    int plain = layer.enabled && !layer.hofs && layer.height == H && layer.width == W &&
+    const int weather = weather_pixels && ctr_weather_active();
+    int plain = !weather && !ctr_bgfx_active() &&
+                layer.enabled && !layer.hofs && layer.height == H && layer.width == W &&
                 !((brightness & 31) && (brightness & 0xc000)) &&
                 (!bl || (bl->effect <= G2D_BLEND_ALPHA && !(bl->second & G2D_LAYER_BD)));
     int direct_right = plain && active == 2 && only_3d(desc);
@@ -337,9 +344,13 @@ void ctr_compose_eye(const G2dFrameDesc *desc, const u8 *output, u32 brightness)
         pending = output;
         return;
     }
-    /* Only BG0 and the palette backdrop extend beyond the original
-     * 256 pixels. Keep their alpha, blend factors and brightness. */
+    /* Keep regular menus and dialogue in the central image. An active
+     * weather task can add its own sprite layer to these two strips. */
     G2dFrameDesc sides = {0};
+    if (weather) {
+        sides.objs=&weather_obj;
+        sides.n_objs=1;
+    }
     sides.g3d = &layer;
     sides.backdrop_pal = desc->backdrop_pal;
     sides.blend = desc->blend;
@@ -347,7 +358,8 @@ void ctr_compose_eye(const G2dFrameDesc *desc, const u8 *output, u32 brightness)
     layer.width = SIDES;
     for (int eye = 0; eye < active; ++eye) {
         layer.rgba = margins[eye];
-        compose(&sides, strips, SIDES, brightness);
+        if (!ctr_bgfx_sides(desc, layer.rgba, strips, brightness))
+            compose(&sides, strips, SIDES, brightness);
         for (u32 y = 0; y < H; ++y) {
             const u8 *src = strips + y * SIDES * 4;
             u8 *dst = display[eye] + y * CTR_WIDTH * 4;

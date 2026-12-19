@@ -22,7 +22,7 @@ static inline CtrViewStats ctr_view_measure(const G3dVertex *v,u32 count)
     CtrViewStats s={.closest=0x7fffffff};
     u32 sides=0;
     for (;count;--count,++v) {
-        if (!v->ctr_perspective || v->w<16) continue;
+        if (v->ctr_perspective!=1 || v->w<16) continue;
         const u32 w=(u32)v->w;
         if ((u32)v->z+w > 2*w) continue;
         const u32 y=ctr_view_magnitude(v->y);

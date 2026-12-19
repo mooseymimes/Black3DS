@@ -33,6 +33,8 @@ set(native ${CTR_ROOT}/entry.c ${CTR_ROOT}/present/present.c)
 set_property(SOURCE ${native} APPEND PROPERTY COMPILE_DEFINITIONS BW_WASM_NATIVE_LAYOUT=1)
 set_property(SOURCE ${native} ${_eidos_native_align} APPEND PROPERTY COMPILE_OPTIONS -fshort-enums)
 target_link_libraries(eidos_boot PRIVATE citro3d ctru m)
+target_link_options(eidos_boot PRIVATE
+    -Wl,--wrap=SPL_EMITTER_FreeNodeHeap,--wrap=ov021_FIELD_3DBG_DrawBillboard)
 if("$ENV{ATLAS_VARIANT}" STREQUAL "benchmark")
     add_compile_definitions(CTR_BENCHMARK=1 CTR_RELAY_COMPARE=1 CTR_GLIDE_COMPARE=1 CTR_SUMMIT_COMPARE=1 CTR_CREST_COMPARE=1 CTR_BROOK_COMPARE=1 CTR_HAVEN_COMPARE=1 CTR_CADENCE_COMPARE=1 CTR_SPRINT_COMPARE=1 CTR_PRISM_COMPARE=1 CTR_TEMPO_COMPARE=1)
 endif()
