@@ -1,0 +1,51 @@
+/* Xtransceiver's BG2 and BG3 are 256x256 affine tile maps with identity
+ * transforms. Decode each visible tile once, preserving the engine's tile
+ * flips, avatar overrides and transparent index. No data survives a draw. */
+static int ctr_portrait_tiles(const Engine *e, u32 n, u16 cnt, const u8 *ext,
+                              u8 *px, RasMemo *mm)
+{
+    G2dAffine m;
+    s32 rx, ry;
+    if (!ext || (cnt >> 14) != 1u) return 0;
+    read_affine(e, n, &m, &rx, &ry);
+    if (m.pa != 256 || m.pd != 256 || m.pb || m.pc || rx || ry) return 0;
+
+    const u8 *map = e->bgv + screen_base(e, cnt);
+    u32 colors[16][256], ready = 0;
+    for (u32 y = 0; y < SCREEN_H; y += 8) {
+        for (u32 x = 0; x < SCREEN_W; x += 8) {
+            u32 entry = bw_rd16(map);
+            map += 2;
+            u32 bank = G2D_SCR_PAL(entry);
+            const u8 *pal = ext + bank * 512;
+            u32 *lut = colors[bank];
+            if (!(ready & (1u << bank))) {
+                ready |= 1u << bank;
+                lut[0] = 0;
+                for (u32 v = 1; v < 256; ++v)
+                    put_rgb((u8 *)(lut + v), bgr555(bw_rd16(pal + v * 2)));
+            }
+            if (mm->entry != entry) {
+                g2d_bg_tile(&e->ncgr[n], G2D_SCR_TILE(entry), G2D_SCR_HFLIP(entry),
+                            G2D_SCR_VFLIP(entry), mm->tile);
+                mm->entry = entry;
+                player_tile(pal, mm);
+            }
+            for (u32 j = 0; j < 8; ++j) {
+                u8 *line = px + ((y + j) * SCREEN_W + x) * 4;
+                const u8 *row = mm->tile + j * 8;
+                if (!mm->rgb_ok) {
+                    for (u32 i = 0; i < 8; ++i)
+                        memcpy(line + i * 4, lut + row[i], 4);
+                } else {
+                    for (u32 i = 0; i < 8; ++i) {
+                        if (!row[i]) continue;
+                        memcpy(line + i * 4, mm->rgb + (j * 8 + i) * 3, 3);
+                        line[i * 4 + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    return 1;
+}

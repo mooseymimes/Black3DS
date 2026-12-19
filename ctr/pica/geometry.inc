@@ -1,0 +1,285 @@
+/* Included in hw3d.c after the GX texture resolver. Both eyes share the
+ * same clip positions. The PICA vertex program applies eye separation. */
+#include "pica/pica.h"
+#include "telemetry.h"
+#include "system/tempo.h"
+#include "pica/battler.inc"
+#include "pica/cull.inc"
+#include "pica/light.inc"
+#include "pica/field_fx.inc"
+#include "pica/bump.inc"
+#ifdef __3DS__
+#define CTR_LATE
+#endif
+#include "pica/mesh_stage.inc"
+/* The FIFO implementation is inserted later in the same translation unit. */
+#if defined(__3DS__) && !defined(CTR_MESH_REFERENCE) && !defined(BLACK3DS_EXPERIMENTAL_PACKED)
+#define CTR_SKIN
+#define CTR_RIGID
+#ifndef CTR_SCENERY_REFERENCE
+#define CTR_SCENERY
+#include "system/fifo/scenery.h"
+#endif
+static void ctr_rigid_invalidate(void);
+static void ctr_rigid_reset(void);
+static int ctr_rigid_begin(unsigned polys);
+static int ctr_rigid_stage(const G3dGeom *,u32 *,PicaVertex *,u16 *,unsigned *,
+                           float,float,int,float *);
+static void ctr_skin_materialize(void);
+static void ctr_skin_invalidate(void);
+static void ctr_skin_begin_swap(void);
+static void ctr_skin_reset(void);
+static void ctr_skin_finish(int);
+static u32 ctr_skin_opaque_prefix(void);
+static int ctr_skin_stage(PicaVertex *,u16 *,unsigned *,unsigned *,unsigned *);
+#else
+void ctr_prism_geom_stats(unsigned *hits,unsigned *tests) { *hits=*tests=0; }
+unsigned ctr_prism_skin_faces(void) { return 0; }
+#endif
+/* Staging a swap resolves every mutable texture and copies every vertex
+ * immediately. Draw only when a display or a VRAM capture consumes it. */
+static int pica_pending;
+static unsigned pica_count;
+int ctr_scene_wide(void) { return pica_pending>1; }
+int ctr_scene_direct(unsigned backdrop, const PicaTileLayer *hud, const PicaTileLayer *rear,
+                     unsigned alpha, int shade, const PicaBattle *battle,unsigned master)
+{
+#ifdef CTR_LATE
+    if (pica_pending>1 && ctr_late.n) ctr_late_finish();
+#endif
+    return pica_pending>1 ? pica_direct(pica_count,pica_pending-1,backdrop,hud,rear,alpha,shade,battle,master) : 0;
+}
+/* Leave the raw scene pending. If a later DS operation wants its unblended
+ * pixels before a swap, g3d_hw_frame() can still materialize them. */
+int ctr_scene_feedback(const PicaTileLayer *overlay, unsigned back,
+                       unsigned weight, unsigned char *bank)
+{
+#ifdef CTR_LATE
+    if (pica_pending==1 && ctr_late.n) ctr_late_finish();
+#endif
+    return pica_pending==1 && pica_feedback(pica_count,overlay,back,weight,bank);
+}
+static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3, int views, int pack)
+{
+#ifdef CTR_LATE
+    ctr_late_clear();
+#endif
+    const G3dGeom *g = &g_hw.geom;
+    if (!g->n_polys || g->n_polys>PICA_POLYS ||
+        (d3 & 0x4000) || cd != 32767 ||
+        (t->width!=256 && t->width!=320) || t->height!=192 ||
+        /* A capture consumes the 256-wide readback, even on a skipped
+         * presentation. The DS compositor still owns blending and VRAM. */
+        (t->width!=256 && (bw_io_read32(G2D_HW_DISPCAPCNT)&0x80000000u))) return 0;
+    unsigned clear = ((unsigned)c5to8(cc)<<24) | (c5to8(cc>>5)<<16)
+                   | (c5to8(cc>>10)<<8) | ((cc>>16 & 31)*255/31);
+    PicaVertex *buffer = pica_begin(t->width,clear,t->alpha_ref*255/31,views==2);
+    if (!buffer) return 0;
+    PicaPacked *packed=pack ? pica_packed_buffer() : NULL;
+    const CtrSun sun=ctr_sun_begin(views,g_hw.gx.mtx.proj.m);
+    const CtrFieldFx fx=ctr_field_fx_begin(views);
+    const CtrFieldSun *field=ctr_field_sun();
+    const int effects=views && field && field->outdoor && (ctr_water || ctr_bump_mode || sun.diorama);
+    CtrPackRange range={0};
+    if (views) {
+        float plane,strength,lo,hi,pivot;
+        ctr_projection_params(&plane,&strength);
+        ctr_projection_bounds(&lo,&hi,&pivot);
+        pica_projection(plane,strength,lo,hi,pivot);
+        /* Billboards use the floating point program's per-cell X offset.
+         * Never flatten them to the compact stream's on/off stereo bit. */
+        if (ctr_battler_begin(g,plane,strength,lo,hi,pivot) && packed) return -1;
+    }
+    /* One-based slots, valid only within the current material batch.
+     * An input vertex shared with a different texture, alpha or toon
+     * setting must be converted again. Unusually large input streams
+     * still have a four-corners-per-polygon bound on output. */
+    static u16 remap[PICA_CORNERS];
+    const unsigned limit=g->n_verts<PICA_CORNERS ? g->n_verts : PICA_CORNERS;
+    memset(remap,0,limit*sizeof(*remap));
+    u16 *elements=pica_begin_indices();
+#ifdef CTR_QUAD_STREAM
+    if (CTR_SPRINT_ACTIVE) ctr_quad_stage(buffer,elements);
+#endif
+    unsigned end=0, used=0, first_poly=0;
+#ifdef CTR_SKIN
+    const int resident=ctr_rigid_begin(g->n_polys);
+    if (!ctr_skin_stage(buffer,elements,&used,&end,&first_poly)) return 0;
+#endif
+    for (u32 i=first_poly; i<g->n_polys;) {
+        const G3dPoly p=g->polys[i];
+        u32 a=p.attr?p.attr:0x001f00c0, alpha=G3D_ATTR_ALPHA(a);
+        if (p.count<3 || p.count>4 || !alpha || !(a&0xc0) || G3D_ATTR_MODE(a)==3) { i++; continue; }
+        const G3dTexture *tex=lookup(NULL,i);
+        float du=tex && !packed ? 1.f/(16*tex->width) : 0;
+        float dv=tex && !packed ? 1.f/(16*tex->height) : 0;
+        const unsigned start=end, fx_first=used;
+        unsigned base=used;
+        const u8 *table=G3D_ATTR_MODE(a)==2 && !t->highlight ? t->toon : NULL;
+        const int crop=t->width==320 && !g->verts[g->idx[p.first]].ctr_perspective;
+        const CtrBattler *actor=crop && ctr_battler_ready ? ctr_battler_find(&p) : NULL;
+        const float shift=actor ? actor->shift : 0;
+        u64 fx_hash=g_lookup_hash;
+        const u8 *rgba=tex ? tex->rgba : NULL;
+        if (tex && fx.active && !crop) rgba=ctr_field_fx_texture(&fx,&p,tex,&fx_hash);
+        const int world=tex && ctr_sun_material(&sun,&p,crop);
+        const int lit=world && sun.level && rgba==tex->rgba;
+        const int haze=world && sun.haze_scale && (a&0x8000u);
+        unsigned match=(effects || (CTR_TEMPO_ACTIVE && haze)) && !crop && tex && rgba==tex->rgba &&
+            tex->width<=128 && tex->height<=128 && !(a&0x4030) ?
+            ctr_bump_match(tex,fx_hash) : 0;
+        /* Crossed tree cards can turn exactly face-on. A lighting normal
+         * is not a reliable test of distance for known scenery. Leave
+         * unclassified sprites on the existing billboard exclusion. */
+        const int scenery_haze=CTR_TEMPO_ACTIVE && haze && match;
+        const int surface=ctr_bump_mode && world && (a&0x80cf)==0x8081 && (match&16);
+        unsigned material=match&15,style=0;
+        if (material==4 && ctr_water && tex->width<=64 && tex->height<=64) {
+            /* 32 phases at 15 Hz. Use one phase for all tiles and eyes. */
+            style=4|(((ctr_water_tick>>2)&31)<<3)|(((field->night+32)>>6)<<8);
+        } else if (sun.diorama && alpha==31 && material!=4 && (material || (match&16))) {
+            style=(material ? material : 5)|(((field->night+32)>>6)<<8);
+        }
+        unsigned bump=0;
+        int light=0;
+#ifdef CTR_RIGID
+        int rigid=0;
+        float move[6];
+#endif
+#ifdef CTR_QUAD_STREAM
+        unsigned billboard=0;
+        if (shift && CTR_SPRINT_ACTIVE && !lit && !haze && !surface && !table &&
+            !packed && limit==g->n_verts)
+            billboard=ctr_quad_stream(g,i,t->width==320,crop,views==2,du,dv,alpha,
+                                      shift,buffer,elements,remap,&used,&end);
+        if (billboard) i=billboard;
+        else
+#endif
+        if (!lit && !haze && !surface && !shift && !table && limit==g->n_verts) {
+#ifdef CTR_RIGID
+            if (resident && !crop && alpha==31 && (!tex || rgba==tex->rgba))
+                rigid=ctr_rigid_stage(g,&i,buffer,elements,&end,du,dv,views==2,move);
+            if (!rigid)
+#endif
+            {
+#ifdef CTR_LATE
+                /* CPU glow extraction reads these positions during staging. */
+                ctr_late.active=ctr_late_skip && views && !packed && (!tex || rgba==tex->rgba);
+#endif
+                i=ctr_plain_mesh(g,i,t->width==320,crop,views==2,du,dv,alpha,
+                                 buffer,packed,&range,elements,remap,&used,&end);
+            }
+        } else do {
+            const G3dPoly *poly=&g->polys[i];
+            if (poly->teximage!=p.teximage || poly->pltt_base!=p.pltt_base ||
+                poly->attr!=p.attr || poly->count<3 || poly->count>4 ||
+                crop!=(t->width==320 && !g->verts[g->idx[poly->first]].ctr_perspective)) break;
+            int next=(lit || haze || surface) ? ctr_sun_face(&sun,g,poly) : 0;
+            if (surface) {
+                unsigned key=next ? ctr_bump_face(&sun,g,poly) : 0;
+                if (end!=start && key!=bump) break;
+                bump=key;
+            }
+            unsigned first=used;
+            if (lit || haze) {
+                /* Split only the shared vertices across a lighting change.
+                 * Keep the entire material in one indexed draw call. */
+                if (next!=light) base=used;
+                light=next;
+            }
+            for (unsigned j=0; j<poly->count; ++j) {
+                const unsigned idx=g->idx[poly->first+j];
+                if (j==3) {
+                    elements[end]=elements[end-3]; elements[end+1]=elements[end-1]; end+=2;
+                }
+                if (idx<limit) {
+                    unsigned slot=remap[idx];
+                    if (slot>base) {
+                        elements[end++]=slot-1;
+                        continue;
+                    }
+                    remap[idx]=used+1;
+                }
+                const G3dVertex *v=&g->verts[idx];
+                elements[end++]=used;
+                const u8 *rgb=table ? table+(v->r>>3)*3 : NULL;
+                const unsigned stereo=views==2 && v->ctr_perspective && v->w>0;
+                const unsigned opacity=haze && (light || (scenery_haze && v->ctr_perspective && v->w>0))
+                    ? ctr_transmittance(&sun,v->w) : alpha;
+                if (packed) {
+                    u32 color=rgb ? rgb[0]|(rgb[1]<<8)|(rgb[2]<<16)
+                                  : v->r|(v->g<<8)|(v->b<<16);
+                    ctr_pack_point(packed+used++,v,color|(opacity<<24),stereo,&range);
+                    continue;
+                }
+                PicaVertex *o=&buffer[used++];
+                o->x=v->x*(1.f/4096);
+                o->y=v->y*(1.f/4096);
+                o->w=v->w*(1.f/4096);
+                o->right_x=shift ? shift*o->w : stereo;
+                o->z=((float)v->z-(float)v->w)*(1.f/8192);
+                o->u=v->s*du;
+                o->v=1.f-v->t*dv;
+                o->r=rgb?rgb[0]:v->r;
+                o->g=rgb?rgb[1]:v->g;
+                o->b=rgb?rgb[2]:v->b;
+                o->a=opacity;
+            }
+            if (lit && light) ctr_sun_tint(buffer,packed,first,used,light,&sun);
+            i++;
+        } while (i<g->n_polys);
+        if (tex && rgba!=tex->rgba && alpha==31)
+            ctr_field_fx_emit(&fx,buffer,packed,fx_first,used);
+        /* Keep the original projection flag while gathering quads. Only
+         * the output scissor distinguishes flat actors from screen UI. */
+        int layer=haze ? CTR_HAZE_BATCH : shift ? PICA_BILLBOARD : actor ? PICA_WORLD : crop;
+        if (!pica_surface_batch(rgba,tex?tex->width:0,tex?tex->height:0,
+                        fx_hash,(p.teximage>>16)&15,a,start,end-start,
+                        layer,bump,style)) {
+            return 0;
+        }
+#ifdef CTR_RIGID
+        if (rigid && !pica_rigid_batch(move[0],move[1],move[2],move[3],move[4],move[5])) return 0;
+#endif
+    }
+    if ((range.clip>>24) || (range.tex>>16)) return -1;
+    if (ctr_collect) {
+        ctr_gpu_points+=used; ctr_gpu_indices+=end;
+        if (packed) ctr_gpu_packed+=used;
+    }
+    pica_count=used;
+    pica_pending=views+1;
+    return 1;
+}
+
+static int pica_scene(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3, int views)
+{
+#ifdef BLACK3DS_EXPERIMENTAL_PACKED
+    /* Keep small HUDs on the LCD shader. Large meshes amortize the cost
+     * of binding the compact program and its per-material UV uniforms. */
+    int ready=pica_stage(t,cc,cd,d3,views,g_hw.geom.n_verts>=512);
+    return ready<0 ? pica_stage(t,cc,cd,d3,views,0) : ready;
+#else
+    return pica_stage(t,cc,cd,d3,views,0);
+#endif
+}
+
+static void pica_resolve(G3dTarget *t)
+{
+    const unsigned long long started=CTR_START();
+    const int views=pica_pending-1;
+    pica_pending=0;
+#ifdef CTR_LATE
+    if (ctr_late.n) ctr_late_finish();
+#endif
+    const u8 *src=pica_draw(pica_count);
+    if (views) {
+        if (views==2) ctr_unpack_eye(t,src+320*192*4,1);
+        ctr_unpack_eye(t,src,0);
+    } else {
+        u32 *dst=(u32*)t->rgba;
+        const u32 *pixels=(const u32*)src;
+        for (unsigned i=0; i<256*192; ++i) dst[i]=__builtin_bswap32(pixels[i]);
+    }
+    CTR_END(METRIC_DRAW,started);
+}

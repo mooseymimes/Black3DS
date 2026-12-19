@@ -1,0 +1,56 @@
+; One float layout for GX, indexed object-space meshes and compositor quads.
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+.fvec eye
+.fvec limits
+.fvec fixedDepth
+.fvec pose[81]
+.fvec translation
+.fvec texOffset
+.bool resident
+.constf scale(0.000244140625, 0.000244140625, 0.0001220703125, 0.000244140625)
+.constf bounds(0.01875, 0.0, 0.0, 0.0)
+.constf norm(0.00392156862745, 0.00392156862745, 0.00392156862745, 0.0322580645161)
+.proc main
+    ifu resident
+        ; Mono only. Each object-space vertex selects three raw GX rows.
+        ; Z-W is constant for the batch. Round down before rescaling.
+        mova a0.x, v1.zzzz
+        mov r3.z, fixedDepth.xxxx
+        dp4 r3.x, pose[a0.x+0], v0
+        dp4 r3.y, pose[a0.x+1], v0
+        dp4 r3.w, pose[a0.x+2], v0
+        flr r3, r3
+        mul r3, scale, r3
+    .else
+        ; eye.xy select the X scale (or an explicit alternate X in test meshes).
+        ; eye.zw are the convergence plane and signed parallax per unit of W.
+        ; Translate all four clip coordinates before the W-dependent
+        ; parallax and clamps. Ordinary geometry and LCD quads use zero.
+        add r3, translation, v0
+        mov r0, r3
+        mov r0.y, v1.z
+        mov r0.z, bounds.y
+        dp3 r0.x, eye, r0
+        ; Apply extra distance beyond the battle pivot before the eye sign.
+        mul r2.xyz, limits, r3.wwww
+        add r1.x, eye.zzzz, -r3.wwww
+        add r1.y, limits.wwww, -r2.zzzz
+        min r1.x, r1.xxxx, r1.yyyy
+        mul r1.x, eye.wwww, r1.xxxx
+        max r1.x, r2.xxxx, r1.xxxx
+        min r1.x, r2.yyyy, r1.xxxx
+        ; v1.z is zero for orthographic UI and for vertices behind the camera.
+        mul r1.x, r1.xxxx, v1.zzzz
+        add r3.x, r0.xxxx, r1.xxxx
+    .end
+    mov outpos, r3
+    ; The same fixed-point scroll applies to the diffuse and bump maps.
+    ; All other surfaces, LCD quads and capture draws use a zero offset.
+    add outtc0, texOffset, v1
+    add outtc1, texOffset, v1
+    mul outclr, norm, v2
+    end
+.end

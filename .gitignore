@@ -1,0 +1,22 @@
+# Only port source, build tools and documentation belong here.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/RELEASE.md
+!/Eidos-LICENSE.txt
+!/build.sh
+!/package.py
+!/ctr/
+ctr/**
+!ctr/**/
+!ctr/**/*.c
+!ctr/**/*.h
+!ctr/**/*.inc
+!ctr/**/*.pica
+!ctr/**/*.py
+!ctr/**/*.cmake
+**/generated/
+**/__pycache__/
+ctr/pica/bump_materials.inc
+ctr/pica/field_materials.inc

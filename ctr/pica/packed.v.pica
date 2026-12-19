@@ -1,0 +1,47 @@
+; Each signed high half is preceded by the low half biased by -32768.
+; Z holds the full signed difference Z-W, with one extra fractional bit.
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+.fvec eye
+.fvec limits
+.fvec texscale
+.constf hi(16.0, 16.0, 8.0, 16.0)
+.constf lo(0.000244140625, 0.000244140625, 0.0001220703125, 0.000244140625)
+.constf norm(0.00392156862745, 0.00392156862745, 0.00392156862745, 0.0322580645161)
+.constf bounds(31.0, 1.0, 32.0, 32768.0)
+.proc main
+    mov r0.xy, v0.ywyw
+    mov r0.zw, v1.ywyw
+    mov r1.xy, v0.xzxz
+    mov r1.zw, v1.xzxz
+    mul r0, hi, r0
+    add r1, bounds.wwww, r1
+    mul r1, lo, r1
+    add r0, r0, r1
+    ; Share the flipped, normalised UVs with the normal map.
+    mul r2.xy, texscale, v2
+    add r2.y, bounds.yyyy, -r2.yyyy
+    mov outtc0.xy, r2
+    mov outtc1.xy, r2
+    ; Bits 0..4 are DS opacity. Bit 5 enables depth only on this vertex.
+    slt r3.x, bounds.xxxx, v3.wwww
+    mul r3.y, bounds.zzzz, r3.xxxx
+    mov r1, v3
+    add r1.w, v3.wwww, -r3.yyyy
+    mul outclr, norm, r1
+    mov outpos.yzw, r0
+    mul r0.x, eye.xxxx, r0.xxxx
+    ; Match the floating point program's distance curve.
+    mul r2.xyz, limits, r0.wwww
+    add r1.x, eye.zzzz, -r0.wwww
+    add r1.y, limits.wwww, -r2.zzzz
+    min r1.x, r1.xxxx, r1.yyyy
+    mul r1.x, eye.wwww, r1.xxxx
+    max r1.x, r2.xxxx, r1.xxxx
+    min r1.x, r2.yyyy, r1.xxxx
+    mul r1.x, r1.xxxx, r3.xxxx
+    add outpos.x, r0.xxxx, r1.xxxx
+    end
+.end

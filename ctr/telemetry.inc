@@ -1,0 +1,424 @@
+/* Only send timing, fixed stage names and numeric diagnostics to the
+ * netloader. Paths, general log text, input and saves stay on the SD. */
+#include "telemetry.h"
+#include "system/stride.h"
+#include "system/summit.h"
+#include "system/crest.h"
+#include "system/cadence.h"
+#include "system/sprint.h"
+#include "system/prism.h"
+#include "system/tempo.h"
+#include "system/stridepan.h"
+#include <sys/socket.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <3ds/3dslink.h>
+
+int ctr_collect, ctr_netlaunch;
+int ctr_bench_reference;
+unsigned ctr_gpu_captures;
+unsigned ctr_glide_hidden;
+unsigned ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved;
+unsigned ctr_tex_checks,ctr_tex_current,ctr_bind_checks,ctr_bind_current;
+unsigned ctr_history_frames;
+unsigned ctr_retry_frames;
+unsigned ctr_worker_tasks;
+unsigned ctr_audio_tasks;
+unsigned ctr_gpu_direct;
+unsigned ctr_encounter_frames;
+static unsigned ctr_native_frames;
+static unsigned ctr_gpu_fades;
+unsigned ctr_wide_misses, ctr_wide_state[9];
+unsigned ctr_mesh_lists, ctr_mesh_points, ctr_gpu_points, ctr_gpu_indices;
+unsigned ctr_pose_hits, ctr_pose_points;
+unsigned ctr_skin_points, ctr_skin_reused;
+unsigned ctr_basis_points, ctr_rigid_points, ctr_rigid_reused;
+unsigned ctr_scenery_lists, ctr_scenery_polys, ctr_scenery_verts;
+unsigned ctr_scenery_views, ctr_scenery_tests;
+unsigned ctr_pan_views, ctr_pan_inside, ctr_pan_deferred;
+unsigned ctr_drift_mono,ctr_drift_checks,ctr_drift_groups,ctr_drift_total;
+unsigned ctr_atlas_runs,ctr_atlas_reused,ctr_atlas_copied;
+unsigned ctr_block_tests,ctr_block_hits;
+unsigned ctr_cell_tests,ctr_cell_hits;
+unsigned ctr_place_tests,ctr_place_hits,ctr_quad_early,ctr_quad_late,ctr_quad_done;
+unsigned ctr_vista_models,ctr_vista_hits,ctr_vista_shapes,ctr_vista_fallback;
+unsigned ctr_extra_points, ctr_extra_hits, ctr_extra_scroll;
+unsigned ctr_late_queued, ctr_late_done, ctr_late_dropped;
+int ctr_late_skip;
+unsigned ctr_gpu_packed;
+unsigned ctr_clipped;
+static int link_fd = -1;
+static u32 *socket_mem;
+static u64 ticks[METRIC_COUNT];
+static unsigned calls[METRIC_COUNT];
+
+static void stream_line(const char *line)
+{
+    if (link_fd < 0) return;
+    size_t n = strlen(line);
+    size_t offset=0;
+    while (offset<n) {
+        ssize_t sent=send(link_fd,line+offset,n-offset,MSG_DONTWAIT|MSG_NOSIGNAL);
+        if (sent>0) { offset+=(size_t)sent; continue; }
+        if (!offset && sent<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return;
+        close(link_fd);
+        link_fd=-1;
+        break;
+    }
+}
+
+#define CTR_REPORT_WRITER 1
+#include "report_writer.inc"
+#include "report_batch.inc"
+#include "report_events.inc"
+#ifdef CTR_BENCHMARK
+#include "present/hitch.inc"
+#endif
+#include "system/brook.h"
+#include "system/haven.h"
+
+void ctr_event(const char *stage, unsigned id, unsigned value)
+{
+    if (!ctr_netlaunch && !ctr_collect) return;
+    char line[128];
+    snprintf(line,sizeof line,"CTR event %s %u %u\n",stage,id,value);
+    if (sprint_load_event(stage,value,line)) return;
+    ctr_flush_load_events();
+    ctr_report_line(line);
+}
+
+#ifdef CTR_BENCHMARK
+void ctr_report_gaps(unsigned first,unsigned other)
+{
+    char line[112];
+    snprintf(line,sizeof line,"CTR hitch us report %u first %u other %u\n",
+             ctr_report.last_us,first,other);
+    ctr_report_line(line);
+}
+
+void ctr_bench_report(unsigned frame,unsigned count,unsigned p50,unsigned p95,
+                      unsigned p99,unsigned peak,unsigned slow,int audio,unsigned drains)
+{
+    ctr_hitch_report();
+    char line[192];
+    snprintf(line,sizeof line,"CTR bench %u gaps %u us %u %u %u %u over50 %u NDSP %d refills %u\n",
+             frame,count,p50,p95,p99,peak,slow,audio,drains);
+    ctr_report_line(line);
+    ctr_report_end();
+}
+#endif
+
+static void link_close(void)
+{
+    if (link_fd >= 0) {
+        stream_line("CTR game closed\n");
+        if (link_fd >= 0) close(link_fd);
+        link_fd = -1;
+    }
+    if (R_SUCCEEDED(socExit())) free(socket_mem);
+    socket_mem = NULL;
+}
+
+static void link_open(void)
+{
+    if (!__3dslink_host.s_addr) return;
+    ctr_netlaunch = 1;
+    socket_mem = memalign(0x1000, 0x100000);
+    if (!socket_mem) return;
+    if (R_FAILED(socInit(socket_mem, 0x100000))) {
+        free(socket_mem);
+        socket_mem = NULL;
+        return;
+    }
+    atexit(link_close);
+    link_fd = link3dsConnectToHost(false, false);
+    if (link_fd >= 0) {
+        bool newer = false;
+        APT_CheckNew3DS(&newer);
+        char line[180];
+        snprintf(line, sizeof line, "CTR Black3DS profiling, New3DS %d, heap %lu KiB, linear %lu KiB, target field 30 fps, battle 60 fps\n",
+                 newer, (unsigned long)envGetHeapSize()/1024, (unsigned long)envGetLinearHeapSize()/1024);
+        stream_line(line);
+    }
+}
+
+unsigned long long ctr_stamp(void) { return svcGetSystemTick(); }
+void ctr_record(int part, unsigned long long start)
+{
+    u64 now=svcGetSystemTick();
+    ticks[part] += now - start;
+#ifdef CTR_BENCHMARK
+    ctr_hitch_record(part,start,now);
+#endif
+    ++calls[part];
+}
+
+static unsigned elapsed_ms(int part)
+{
+    return (unsigned)(ticks[part] * 1000 / SYSCLOCK_ARM11);
+}
+
+#include "system/step_profile.inc"
+
+void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
+{
+    ctr_report_begin();
+    char line[320];
+    unsigned fps10 = ms ? shown * 10000u / ms : 0;
+    unsigned ups10 = ms ? 3000000u / ms : 0;
+    snprintf(line,sizeof line,
+        "CTR frame %u, %u of last 300 shown in %u ms, slider %u%%, fps %u.%u, updates/s %u.%u\n",
+        frame, shown, ms, depth, fps10/10, fps10%10, ups10/10, ups10%10);
+    ctr_report_line(line);
+    /* Compose includes the initial LCD attempt and audio includes any
+     * retries. Charge both only once, in the presentation total. */
+    unsigned compose=elapsed_ms(METRIC_COMPOSE), draw=elapsed_ms(METRIC_DRAW);
+    unsigned queue=elapsed_ms(METRIC_QUEUE);
+    unsigned audio=elapsed_ms(METRIC_AUDIO), retry=elapsed_ms(METRIC_RETRY);
+    unsigned jobs=__atomic_exchange_n(&ctr_worker_tasks,0u,__ATOMIC_RELAXED);
+    unsigned voices=__atomic_exchange_n(&ctr_audio_tasks,0u,__ATOMIC_RELAXED);
+    if (jobs) ctr_event("compositor jobs",jobs,frame);
+    snprintf(line,sizeof line,
+        "CTR totals ms, prepare %u (%u swaps), draw+readback %u (%u resolves), 2D %u, audio %u, present+wait %u, heap used %lu KiB\n",
+        elapsed_ms(METRIC_PREPARE), calls[METRIC_PREPARE], draw+elapsed_ms(METRIC_FINISH), calls[METRIC_DRAW],
+        compose>draw+queue ? compose-draw-queue : 0, audio>retry ? audio-retry : 0,
+        elapsed_ms(METRIC_PRESENT)+queue+retry,
+        (unsigned long)mallinfo().uordblks / 1024);
+    ctr_report_line(line);
+    if (voices) {
+        snprintf(line,sizeof line,"CTR audio helper blocks %u\n",voices);
+        ctr_report_line(line);
+    }
+    if (ctr_gpu_captures) {
+        if (ctr_history_frames) ctr_event("history LCD",ctr_history_frames,frame);
+        ctr_history_frames=0;
+        snprintf(line,sizeof line,"CTR PICA captures %u of 300\n",ctr_gpu_captures);
+        ctr_report_line(line);
+        ctr_gpu_captures=0;
+    }
+    if (ctr_gpu_direct) {
+        snprintf(line,sizeof line,"CTR PICA direct %u of %u shown\n",ctr_gpu_direct,shown);
+        ctr_report_line(line);
+        ctr_gpu_direct=0;
+    }
+    if (ctr_encounter_frames || calls[METRIC_SWAP]) {
+        extern unsigned ctr_decoded_bytes(void);
+        snprintf(line,sizeof line,"CTR LCD ms: swap %u early %u late %u lower %u finish %u, encounter wide %u, decoded %u KiB, LCD retries %u/%u\n",
+                 elapsed_ms(METRIC_SWAP),queue+retry,elapsed_ms(METRIC_LATE),elapsed_ms(METRIC_LOWER),
+                 elapsed_ms(METRIC_LCD),ctr_encounter_frames,ctr_decoded_bytes()/1024,
+                 ctr_retry_frames,calls[METRIC_RETRY]);
+        ctr_report_line(line);
+        ctr_encounter_frames=ctr_retry_frames=0;
+    }
+    if (ctr_native_frames) {
+        snprintf(line,sizeof line,"CTR native 400x240 %u of %u shown\n",ctr_native_frames,shown);
+        ctr_report_line(line);
+        ctr_native_frames=0;
+    }
+    if (ctr_gpu_fades || ctr_relief_light || ctr_relief_full || ctr_water_draws || ctr_toy_draws) {
+        snprintf(line,sizeof line,"CTR GPU fades %u, bump batches light %u full %u, water %u diorama %u\n",
+                 ctr_gpu_fades,ctr_relief_light,ctr_relief_full,ctr_water_draws,ctr_toy_draws);
+        ctr_report_line(line);
+        ctr_gpu_fades=ctr_relief_light=ctr_relief_full=0;
+        ctr_water_draws=ctr_toy_draws=0;
+    }
+    if (calls[METRIC_OPEN] || calls[METRIC_ARCHIVE] || calls[METRIC_OVERLAY]) {
+        snprintf(line,sizeof line,"CTR load ms: file handles %u (%u), reads %u (%u), overlays %u (%u)\n",
+                 elapsed_ms(METRIC_OPEN),calls[METRIC_OPEN],elapsed_ms(METRIC_ARCHIVE),calls[METRIC_ARCHIVE],
+                 elapsed_ms(METRIC_OVERLAY),calls[METRIC_OVERLAY]);
+        ctr_report_line(line);
+    }
+    if (ctr_wide_misses) {
+        const unsigned *s=ctr_wide_state;
+        snprintf(line,sizeof line,
+                 "CTR wide fallback %u, last DC %08x BG %08x %08x blend %08x bright %04x scroll %08x %08x %08x %08x\n",
+                 ctr_wide_misses,s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8]);
+        ctr_report_line(line);
+        ctr_wide_misses=0;
+    }
+    if (ctr_gpu_indices || ctr_mesh_lists) {
+        snprintf(line,sizeof line,"CTR meshes %u lists, %u source vertices, PICA %u vertices for %u indices, %u packed, capture finish %u ms, reused %u lists %u vertices\n",
+                 ctr_mesh_lists,ctr_mesh_points,ctr_gpu_points,ctr_gpu_indices,ctr_gpu_packed,elapsed_ms(METRIC_FINISH),
+                 ctr_pose_hits,ctr_pose_points);
+        ctr_report_line(line);
+        ctr_mesh_lists=ctr_mesh_points=ctr_gpu_points=ctr_gpu_indices=ctr_gpu_packed=0;
+        ctr_pose_hits=ctr_pose_points=0;
+    }
+    if (ctr_cell_tests || ctr_place_tests || ctr_quad_early || ctr_quad_late || ctr_quad_done) {
+        snprintf(line,sizeof line,"CTR relay placements %u of %u, cells %u of %u, quads %u direct %u delayed %u resolved\n",
+                 ctr_place_hits,ctr_place_tests,ctr_cell_hits,ctr_cell_tests,
+                 ctr_quad_early,ctr_quad_late,ctr_quad_done);
+        ctr_report_line(line);
+        ctr_place_tests=ctr_place_hits=ctr_cell_tests=ctr_cell_hits=0;
+        ctr_quad_early=ctr_quad_late=ctr_quad_done=0;
+    }
+    if (ctr_block_tests || ctr_vista_models || ctr_vista_fallback) {
+        snprintf(line,sizeof line,"CTR static %u models, %u reused, %u shapes, %u fallback, boxes %u of %u\n",
+                 ctr_vista_models,ctr_vista_hits,ctr_vista_shapes,ctr_vista_fallback,
+                 ctr_block_hits,ctr_block_tests);
+        ctr_report_line(line);
+        ctr_block_tests=ctr_block_hits=0;
+        ctr_vista_models=ctr_vista_hits=ctr_vista_shapes=ctr_vista_fallback=0;
+    }
+    if (CTR_CREST_ACTIVE) {
+        snprintf(line,sizeof line,"CTR crest bands %u of %u, deferred %u resolved %u\n",
+                 ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved);
+        ctr_report_line(line);
+        ctr_lcd_bands=ctr_lcd_possible=ctr_upload_queued=ctr_upload_resolved=0;
+    }
+    if (CTR_SUMMIT_ACTIVE) {
+        snprintf(line,sizeof line,"CTR summit textures %u of %u, bindings %u of %u\n",
+                 ctr_tex_current,ctr_tex_checks,ctr_bind_current,ctr_bind_checks);
+        ctr_report_line(line);
+        ctr_tex_current=ctr_tex_checks=ctr_bind_current=ctr_bind_checks=0;
+    }
+    if (CTR_STRIDE_ACTIVE) {
+        unsigned paired=0, eligible=0, reads=0, bytes=0;
+        extern void ctr_audio_pair_stats(unsigned *,unsigned *);
+        extern void ctr_read_cache_stats(unsigned *,unsigned *);
+        ctr_audio_pair_stats(&paired,&eligible);
+        ctr_read_cache_stats(&reads,&bytes);
+        snprintf(line,sizeof line,"CTR glide bypass %u vertices, ms view %u sort %u stage %u, paired %u of %u, reads %u bytes %u\n",
+                 ctr_glide_hidden,elapsed_ms(METRIC_VIEW),elapsed_ms(METRIC_SORT),
+                 elapsed_ms(METRIC_STAGE),paired,eligible,reads,bytes);
+        ctr_report_line(line);
+        ctr_glide_hidden=0;
+    }
+    if (ctr_atlas_runs || ctr_atlas_copied) {
+        snprintf(line,sizeof line,"CTR map cache %u runs, %u visible faces reused, %u indices reused\n",
+                 ctr_atlas_runs,ctr_atlas_reused,ctr_atlas_copied);
+        ctr_report_line(line);
+        ctr_atlas_runs=ctr_atlas_reused=ctr_atlas_copied=0;
+    }
+    if (ctr_basis_points || ctr_rigid_points) {
+        snprintf(line,sizeof line,"CTR rigid %u cached projections, %u GPU vertices, %u reused\n",
+                 ctr_basis_points,ctr_rigid_points,ctr_rigid_reused);
+        ctr_report_line(line);
+        ctr_basis_points=ctr_rigid_points=ctr_rigid_reused=0;
+    }
+    if (ctr_scenery_lists || ctr_scenery_verts || ctr_scenery_views || ctr_scenery_tests) {
+        snprintf(line,sizeof line,"CTR scenery %u whole lists skipped, %u polygons skipped, %u vertices reused, %u view vertices reused, %u face tests reused\n",
+                 ctr_scenery_lists,ctr_scenery_polys,ctr_scenery_verts,ctr_scenery_views,ctr_scenery_tests);
+        ctr_report_line(line);
+        ctr_scenery_lists=ctr_scenery_polys=ctr_scenery_verts=0;
+        ctr_scenery_views=ctr_scenery_tests=0;
+    }
+    if (ctr_pan_views || ctr_pan_inside || ctr_pan_deferred) {
+        snprintf(line,sizeof line,"CTR pan %u view vertices summarized, %u interior polygons accepted, %u hidden positions deferred\n",
+                 ctr_pan_views,ctr_pan_inside,ctr_pan_deferred);
+        ctr_report_line(line);
+        ctr_pan_views=ctr_pan_inside=ctr_pan_deferred=0;
+    }
+    if (ctr_extra_points) {
+        snprintf(line,sizeof line,"CTR expanded %u GPU vertices, %u reused, %u scrolled\n",
+                 ctr_extra_points,ctr_extra_hits,ctr_extra_scroll);
+        ctr_report_line(line);
+        ctr_extra_points=ctr_extra_hits=ctr_extra_scroll=0;
+    }
+    if (ctr_late_queued || ctr_late_done || ctr_late_dropped) {
+        snprintf(line,sizeof line,"CTR late %u vertices queued, %u converted, %u dropped\n",
+                 ctr_late_queued,ctr_late_done,ctr_late_dropped);
+        ctr_report_line(line);
+        ctr_late_queued=ctr_late_done=ctr_late_dropped=0;
+    }
+    if (ctr_skin_points) {
+        snprintf(line,sizeof line,"CTR skin %u vertices, %u reused\n",ctr_skin_points,ctr_skin_reused);
+        ctr_report_line(line);
+        ctr_skin_points=ctr_skin_reused=0;
+    }
+    if (ctr_clipped) {
+        snprintf(line,sizeof line,"CTR offscreen polygons %u\n",ctr_clipped);
+        ctr_report_line(line);
+        ctr_clipped=0;
+    }
+    if (CTR_BROOK_ACTIVE) {
+        extern void ctr_brook_field_stats(unsigned *,unsigned *);
+        extern void ctr_brook_sound_stats(unsigned *,unsigned *,unsigned *);
+        extern void ctr_brook_overlay_stats(unsigned *,unsigned *);
+        unsigned field,fb,sound,sb,ahead,overlays,ob;
+        ctr_brook_field_stats(&field,&fb);
+        ctr_brook_sound_stats(&sound,&sb,&ahead);
+        ctr_brook_overlay_stats(&overlays,&ob);
+        snprintf(line,sizeof line,
+                 "CTR brook field %u bytes %u sound %u bytes %u ahead %u overlays %u bytes %u\n",
+                 field,fb,sound,sb,ahead,overlays,ob);
+        ctr_report_line(line);
+    }
+    if (CTR_HAVEN_ACTIVE) {
+        extern void ctr_haven_stats(unsigned *,unsigned *,unsigned *,unsigned *);
+        extern unsigned ctr_haven_shared_count(void);
+        unsigned staged,bytes,hits,served;
+        ctr_haven_stats(&staged,&bytes,&hits,&served);
+        snprintf(line,sizeof line,"CTR haven staged %u bytes %u hits %u bytes %u shared %u\n",
+                 staged,bytes,hits,served,ctr_haven_shared_count());
+        ctr_report_line(line);
+    }
+    if (CTR_CADENCE_ACTIVE) {
+        extern void ctr_cadence_stats(unsigned *,unsigned *,unsigned *,unsigned *);
+        unsigned planned,late,doubles,early;
+        ctr_cadence_stats(&planned,&late,&doubles,&early);
+        snprintf(line,sizeof line,"CTR cadence planned %u late %u double %u early %u\n",
+                 planned,late,doubles,early);
+        ctr_report_line(line);
+    }
+    if (CTR_SPRINT_ACTIVE) {
+        extern void ctr_sprint_stats(unsigned *,unsigned *,unsigned *,unsigned *);
+        extern unsigned ctr_sprint_obj_count(void);
+        unsigned staged,hits,bytes,cells,tests,quads,attempts;
+        sprint_io_stats(&staged,&hits,&bytes);
+        ctr_sprint_stats(&cells,&tests,&quads,&attempts);
+        snprintf(line,sizeof line,"CTR sprint staged %u hits %u bytes %u cells %u of %u quads %u of %u planes %u\n",
+                 staged,hits,bytes,cells,tests,quads,attempts,ctr_sprint_obj_count());
+        ctr_report_line(line);
+    }
+    if (CTR_PRISM_ACTIVE) {
+        extern void ctr_prism_geom_stats(unsigned *,unsigned *);
+        extern void ctr_prism_lcd_stats(unsigned *,unsigned *,unsigned *);
+        extern unsigned ctr_prism_lcd_count(void);
+        extern unsigned ctr_prism_skin_faces(void);
+        unsigned indices,eligible,movie,title,menu;
+        ctr_prism_geom_stats(&indices,&eligible);
+        ctr_prism_lcd_stats(&movie,&title,&menu);
+        snprintf(line,sizeof line,"CTR prism indices %u of %u fused %u movie %u title %u menu %u\n",
+                 indices,eligible,ctr_prism_lcd_count(),movie,title,menu);
+        ctr_report_line(line);
+        unsigned faces=ctr_prism_skin_faces();
+        if (faces) {
+            snprintf(line,sizeof line,"CTR topology %u skin faces reused\n",faces);
+            ctr_report_line(line);
+        }
+    }
+    if (CTR_TEMPO_ACTIVE) {
+        extern unsigned ctr_tempo_capture_count(void);
+        extern unsigned ctr_tempo_menu_count(void);
+        extern unsigned ctr_tempo_gift_count(void);
+        extern unsigned ctr_tempo_vs_count(void);
+        extern void ctr_tempo_audio_stats(unsigned *,unsigned *);
+        unsigned seeded,blocks;
+        ctr_tempo_audio_stats(&seeded,&blocks);
+        snprintf(line,sizeof line,"CTR tempo downloads %u menu %u rows %u vs %u audio %u of %u\n",
+                 ctr_tempo_capture_count(),ctr_tempo_menu_count(),ctr_tempo_gift_count(),
+                 ctr_tempo_vs_count(),seeded,blocks);
+        ctr_report_line(line);
+    }
+    if (CTR_STRIDEPAN_ACTIVE) {
+        snprintf(line,sizeof line,"CTR drift mono %u of %u groups %u of %u\n",
+                 ctr_drift_mono,ctr_drift_checks,ctr_drift_groups,ctr_drift_total);
+        ctr_report_line(line);
+        ctr_drift_mono=ctr_drift_checks=ctr_drift_groups=ctr_drift_total=0;
+#ifndef CTR_BENCHMARK
+        extern void ctr_stridepan_gaps(unsigned *,unsigned *,unsigned *,unsigned *);
+        unsigned intervals,over50,peak,frame;
+        ctr_stridepan_gaps(&intervals,&over50,&peak,&frame);
+        snprintf(line,sizeof line,"CTR intervals %u over50 %u peak us %u frame %u\n",
+                 intervals,over50,peak,frame);
+        ctr_report_line(line);
+#endif
+    }
+    ctr_step_report();
+    memset(ticks,0,sizeof ticks);
+    memset(calls,0,sizeof calls);
+#ifndef CTR_BENCHMARK
+    ctr_report_end();
+#endif
+}
