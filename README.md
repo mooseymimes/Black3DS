@@ -1,5 +1,7 @@
 # Black3DS
 
+Probably has bugs.
+
 Black3DS brings a native ARM11 build of Pokémon Black to Nintendo 3DS using the Eidos runtime. This experimental release contains the 3DS port, the Hard AI engine and local build tools. You supply your own English cartridge dump and compatible Eidos and Aletheia sources.
 
 ## What's in this version
