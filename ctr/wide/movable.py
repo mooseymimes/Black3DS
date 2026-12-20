@@ -49,9 +49,9 @@ static inline ProcFunc ctr_proc_callback(ProcFunc fn)
     MIi_CpuClear32(0,(void *)0x06020000u,0x20000);"""
     decl = '''#include "../arm9/nns_g2d_res_types.h"
 extern void MIi_CpuCopy32(const void *, void *, u32);'''
-    # GX_LoadOBJ passes DS addresses to DMA, which maps each VRAM page.
-    # Its CPU fallback (including the ribbon's last 32-byte tile) needs
-    # that mapping too. Preserve the DMA path and non-VRAM destinations.
+    # The GX loaders give DMA raw DS addresses. Short transfers (including
+    # the first fragment of a split texture) use a CPU copy instead. Map
+    # its destination one VRAM page at a time, leaving native pointers alone.
     dma = """        MI_DmaCopy32(dmaNo, src, dest, size);
     } else {"""
     cpu_vram = """        MI_DmaCopy32(dmaNo, src, dest, size);
@@ -66,6 +66,12 @@ extern void MIi_CpuCopy32(const void *, void *, u32);'''
             size -= chunk;
         }
     } else {"""
+    # With DMA disabled both async loaders already copy synchronously.
+    # Reuse the mapped fallback without changing the enabled DMA path.
+    async_cpu = """        MI_DmaCopy32Async(dmaNo, src, dest, size, callback, arg);
+    } else {
+        MIi_CpuCopy32(src, dest, size);"""
+    async_mapped = async_cpu.replace("MIi_CpuCopy32(", "GXi_DmaCopy32(GX_DMA_NOT_USE, ")
     new = f'''    # The two LCDC clears in ov020/event_mapchange.c use a shifted literal.
     src = src.replace("(void *)(0x1a << 22)", "(void *)0x06800000u")
     if name.replace(chr(92), "/").endswith("ov174/local_tvt_chara.c"):
@@ -73,8 +79,12 @@ extern void MIi_CpuCopy32(const void *, void *, u32);'''
         src = _need(src, {copy!r}, {split!r})
     elif name.replace(chr(92), "/").endswith("ov174/local_tvt_sys.c"):
         src = _need(src, "MIi_CpuClear32(0,(void *)HW_BG_VRAM,0x40000);", {clear!r})
-    elif name.replace(chr(92), "/").endswith("arm9/gx_load2d.c"):
+    elif name.replace(chr(92), "/").endswith(("arm9/gx_load2d.c", "arm9/gx_load3d.c")):
+        if name.endswith("gx_load3d.c"):
+            # No static pointer casts here to trigger dsaddr's normal prelude.
+            src = PRELUDE_DECL + "\\n" + src
         src = _need(src, {dma!r}, {cpu_vram!r})
+        src = _need(src, {async_cpu!r}, {async_mapped!r})
     elif name.replace(chr(92), "/").endswith("arm9/procsys.c"):
         src = _need(src, '#include "procsys.h"', {proc!r})
         for phase in ("init", "main", "end"):

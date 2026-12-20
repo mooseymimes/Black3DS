@@ -98,6 +98,8 @@ python3 -B ctr/slots/trade_test.py
 python3 -B ctr/difficulty/tests/test_party_exp.py
 # Use the private workspace printed by build.sh
 python3 -B ctr/wide/tests/status.py "$HOME/black3ds-private/cards.XXXXXXXX"
+python3 -B ctr/wide/tests/textures.py "$HOME/black3ds-private/cards.XXXXXXXX"
+python3 -B ctr/wide/tests/callbacks.py "$HOME/black3ds-private/cards.XXXXXXXX"
 python3 -B ctr/wide/tests/process.py "$HOME/black3ds-private/cards.XXXXXXXX"
 python3 -B ctr/wide/tests/menus.py "$HOME/black3ds-private/cards.XXXXXXXX"
 python3 -B ctr/difficulty/tests/test_observations.py "$HOME/black3ds-private/cards.XXXXXXXX"

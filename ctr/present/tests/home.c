@@ -1,5 +1,5 @@
 /* From ctr/present:
- * gcc -std=c11 -Wall -Wextra -O1 -fsanitize=address,undefined tests/home.c -o /tmp/ctr-home
+ * gcc -std=c11 -Wall -Wextra -O1 -no-pie -fsanitize=address,undefined tests/home.c -o /tmp/ctr-home
  * /tmp/ctr-home
  */
 #include <assert.h>
@@ -28,6 +28,7 @@ static u32 *lower_valid[2];
 static struct { u32 *address; } ctr_band_buffers[2];
 static GSPGPU_FramebufferFormat format[2];
 static unsigned front[2], pending[2], swaps[2], sleeps, actions, flushed, invalidated;
+static unsigned latch_delay[2]={2,5};
 enum { OK, INVALIDATE, TOP_FLUSH, BOTTOM_FLUSH };
 static unsigned fail;
 static bool stereo, has_right=true;
@@ -101,7 +102,7 @@ static void gfxScreenSwapBuffers(unsigned screen,bool right_eye)
     ++actions;
     ++swaps[screen];
     front[screen]^=1;
-    pending[screen]=screen==GFX_TOP ? 2 : 5;
+    pending[screen]=latch_delay[screen];
 }
 
 #include "../home.inc"
@@ -147,7 +148,10 @@ static void post(unsigned id,bool s3d)
 
 static void roundtrip(unsigned id,bool s3d)
 {
-    post(id,s3d);
+    /* Only reset mock instrumentation. The previous restore has posted
+     * swaps, but neither LCD has latched them and no new frame exists. */
+    assert(pending[0] && pending[1]);
+    actions=sleeps=flushed=invalidated=swaps[0]=swaps[1]=0;
     home_hook(APTHOOK_ONSLEEP,NULL);
     home_hook(APTHOOK_ONWAKEUP,NULL);
     assert(!actions && !sleeps);
@@ -155,6 +159,8 @@ static void roundtrip(unsigned id,bool s3d)
     assert(!stereo && flushed==3 && invalidated==1);
     assert(!pending[0] && !pending[1]);
     unsigned before=actions;
+    home_hook(APTHOOK_ONSLEEP,NULL);
+    home_hook(APTHOOK_ONWAKEUP,NULL);
     home_hook(APTHOOK_ONSUSPEND,NULL);
     assert(before==actions);
     for (unsigned i=0;i<2;++i)
@@ -177,13 +183,53 @@ static void roundtrip(unsigned id,bool s3d)
     verify(bottom[id],NULL,BOTTOM,0x59fa8722);
 }
 
+static void delayed_latch(unsigned busy)
+{
+    /* The game swap clears normally, but one HOME preview swap finishes
+     * just after the bounded wait. Restore must wait for that LCD too. */
+    post(0,true);
+    latch_delay[busy]=53;
+    home_hook(APTHOOK_ONSUSPEND,NULL);
+    assert(!stereo && pending[busy]==3 && pending[busy^1]==0);
+    latch_delay[busy]=busy==GFX_TOP ? 2 : 5;
+    sleeps=0;
+    home_hook(APTHOOK_ONRESTORE,NULL);
+    assert(sleeps==3 && stereo && swaps[0]==2 && swaps[1]==2);
+    assert(!front[0] && !front[1]);
+    roundtrip(0,true);
+}
+
+static void interrupted_restore(void)
+{
+    post(1,true);
+    home_hook(APTHOOK_ONSUSPEND,NULL);
+    assert(!stereo && swaps[0]==1 && swaps[1]==1);
+    has_right=false;
+    home_hook(APTHOOK_ONRESTORE,NULL);
+    has_right=true;
+    assert(stereo && format[0]==GSP_RGBA8_OES && format[1]==GSP_RGBA8_OES);
+    assert(swaps[0]==1 && swaps[1]==1);
+    /* No new game frame is available on an immediate second press.
+     * Never try to capture the packed preview as a full RGBA image. */
+    actions=sleeps=0;
+    home_hook(APTHOOK_ONSUSPEND,NULL);
+    home_hook(APTHOOK_ONRESTORE,NULL);
+    assert(!actions && !sleeps);
+    post(1,false);
+    roundtrip(1,false);
+}
+
 int main(void)
 {
     /* The title may be suspended before the first game frame exists. */
     home_hook(APTHOOK_ONSUSPEND,NULL);
     home_hook(APTHOOK_ONRESTORE,NULL);
     assert(!actions && !sleeps);
-    for (unsigned i=0;i<4;++i) roundtrip(i&1,!(i&2));
+    for (unsigned i=0;i<4;++i) {
+        post(i&1,!(i&2));
+        for (unsigned n=0;n<8;++n) roundtrip(i&1,!(i&2));
+    }
+    interrupted_restore();
     post(0,true);
     has_right=false;
     home_hook(APTHOOK_ONSUSPEND,NULL);
@@ -191,6 +237,7 @@ int main(void)
     has_right=true;
     assert(!actions && !sleeps);
     for (unsigned busy=0;busy<2;++busy) {
+        delayed_latch(busy);
         post(1,true);
         pending[busy]=1000;
         home_hook(APTHOOK_ONSUSPEND,NULL);
@@ -223,6 +270,7 @@ int main(void)
     pending[1]=actions=0;
     home_hook(APTHOOK_ONSUSPEND,NULL);
     assert(!actions);
+    post(0,true);
     roundtrip(0,true);
-    puts("HOME capture, RGBA8 restoration, stereo, cache invalidation and bounded waits passed");
+    puts("HOME rapid re-entry, RGBA8 restoration, stereo, cache invalidation and delayed handoffs passed");
 }
