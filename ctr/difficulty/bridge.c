@@ -5,6 +5,7 @@
 #include "ov093.h"
 #include "ov093/btl_main.h"
 #include "ov093/btl_client.h"
+#include "ov093/btlv_core.h"
 #include "ov093/btl_pokeparam.h"
 #include "ov093/btl_sickcont.h"
 #include "ov093/btl_server_flow.h"
@@ -13,6 +14,7 @@
 #include "arm9/gf_standard.h"
 #include "arm9/poke_tool.h"
 #include "arm9/mystatus.h"
+#include "arm9/strbuf.h"
 #include "telemetry.h"
 #include "ai.h"
 #include "strategy.h"
@@ -53,6 +55,21 @@ int ctr_team_exp_enabled(void)
     if (lab_ai_active()) return 0;
 #endif
     return ctr_party_exp == 1;
+}
+
+/* The battle view owns this buffer. Use the usual printer and wait state. */
+void ctr_exp_summary(struct BtlvCore *view, u32 count, u32 total)
+{
+    char line[64];
+    u16 text[sizeof line];
+    snprintf(line, sizeof line, "%lu Pok\xe9mon gained\n%lu EXP in total!",
+             (unsigned long)count, (unsigned long)total);
+    unsigned i = 0;
+    for (; line[i]; ++i)
+        text[i] = line[i] == '\n' ? 0xfffe : (u8)line[i];
+    text[i] = 0xffff;
+    STRBUF_SetString(view->msgBuffer, text);
+    BTLV_CORE_PrintMessageBuffer(view);
 }
 
 static void observe_foe(AiMon *m, BattleMon *raw)

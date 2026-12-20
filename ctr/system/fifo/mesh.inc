@@ -181,6 +181,20 @@ static u32 ctr_mesh_extra(const CtrMesh *m)
     return (m->points[0].flags&CTR_MESH_NORMAL) ? sizeof(CtrLighting) : 0;
 }
 
+/* A read-only probe never recycles mesh storage or publishes a partial
+ * draw. Both callers validate the input length before sampling words. */
+static inline u32 ctr_mesh_bucket(const u32 *words,u32 count)
+{
+    return (words[1]^words[count/2]^words[count-2]^count)*0x9e3779b9u>>23;
+}
+
+static inline CtrMesh *ctr_mesh_cached(const u32 *words,u32 count,u32 key)
+{
+    for (CtrMesh *m=ctr_mesh_index[key];m;m=m->next)
+        if (m->words==count && ctr_words_equal((const u32 *)(m->points+m->count),words,count)) return m;
+    return NULL;
+}
+
 static CtrMesh *ctr_mesh_lookup(const u32 *words,u32 count)
 {
     static int unavailable;
@@ -197,9 +211,9 @@ static CtrMesh *ctr_mesh_lookup(const u32 *words,u32 count)
         }
         if (!ctr_mesh_pool) { unavailable=1; return NULL; }
     }
-    u32 key=(words[1]^words[count/2]^words[count-2]^count)*0x9e3779b9u>>23;
-    for (CtrMesh *m=ctr_mesh_index[key];m;m=m->next)
-        if (m->words==count && ctr_words_equal((const u32 *)(m->points+m->count),words,count)) return m;
+    const u32 key=ctr_mesh_bucket(words,count);
+    CtrMesh *cached=ctr_mesh_cached(words,count,key);
+    if (cached) return cached;
 
     /* Large skinned models can exceed 8,000 words but use fewer than
      * 2,000 vertices. Charge the actual record count, including source
@@ -380,6 +394,12 @@ static void ctr_mesh_transform(G3dGx *gx,const CtrMesh *m,u32 inherited)
     const fx32 *c=NULL;
     const CtrPoint *p=m->points;
     G3dVertex *v=g->verts+g->n_verts;
+#ifdef CTR_JOINT
+    const u32 joint_base=g->n_verts;
+    const int record=perspective && ctr_joint_candidate(gx,m);
+    G3dMtx entry;
+    if (record && !p->slot) entry=*g3d_mtx_stack_clip(&gx->mtx);
+#endif
     for (u32 i=0;i<m->count;i++,p++,v++) {
         if (p->flags&CTR_MESH_BATCH) {
             u32 mode=p->mode;
@@ -437,9 +457,28 @@ static void ctr_mesh_transform(G3dGx *gx,const CtrMesh *m,u32 inherited)
         gx->mtx.clip=clips[slot-1];
         gx->mtx.clip_dirty=0;
     }
+#ifdef CTR_JOINT
+    if (record) ctr_joint_record(m,joint_base,&entry,clips);
+#endif
 }
 
 #include "system/fifo/lit.inc"
+
+static inline void ctr_mesh_finish(G3dGx *gx,const CtrMesh *m,u32 commands)
+{
+    const CtrPoint *p=m->points+m->count-1;
+    gx->cx=p->x; gx->cy=p->y; gx->cz=p->z;
+    if (p->flags&CTR_MESH_ST) { gx->cs=p->s; gx->ct=p->t; }
+    if (p->flags&(CTR_MESH_RGB|CTR_MESH_NORMAL)) { gx->cr=p->r; gx->cg=p->g; gx->cb=p->b; }
+    gx->commands=commands+m->commands;
+    for (u32 j=0;j<6;j++) gx->vtx_cmd_count[j]+=m->op_count[j];
+    g_hw.vtx_adjusted=gx->out->n_verts;
+#ifdef __3DS__
+    if (ctr_collect) { ++ctr_mesh_lists; ctr_mesh_points+=m->count; }
+#else
+    ++ctr_mesh_hits;
+#endif
+}
 
 static int ctr_mesh_submit(const u32 *words,u32 count)
 {
@@ -454,7 +493,9 @@ static int ctr_mesh_submit(const u32 *words,u32 count)
     const u32 commands=gx->commands;
     const u32 inherited=gx->cr|((u32)gx->cg<<8)|((u32)gx->cb<<16);
     if (m->lighting) {
-        if (!ctr_lit_submit(gx,m)) return 0;
+        const u32 mask=G3D_ATTR_LIGHTS(gx->poly_attr_pending);
+        if (!mask) return 0;
+        ctr_lit_submit(gx,m,mask);
     } else
 #ifdef CTR_SKIN
     if (!ctr_skin_defer(gx,m))
@@ -472,17 +513,6 @@ static int ctr_mesh_submit(const u32 *words,u32 count)
             }
         }
     }
-    const CtrPoint *p=m->points+m->count-1;
-    gx->cx=p->x; gx->cy=p->y; gx->cz=p->z;
-    if (p->flags&CTR_MESH_ST) { gx->cs=p->s; gx->ct=p->t; }
-    if (p->flags&(CTR_MESH_RGB|CTR_MESH_NORMAL)) { gx->cr=p->r; gx->cg=p->g; gx->cb=p->b; }
-    gx->commands=commands+m->commands;
-    for (u32 j=0;j<6;j++) gx->vtx_cmd_count[j]+=m->op_count[j];
-    g_hw.vtx_adjusted=g->n_verts;
-#ifdef __3DS__
-    if (ctr_collect) { ++ctr_mesh_lists; ctr_mesh_points+=m->count; }
-#else
-    ++ctr_mesh_hits;
-#endif
+    ctr_mesh_finish(gx,m,commands);
     return 1;
 }

@@ -6,7 +6,9 @@
 enum { CTR_FIELD_BYTES=88*1024, CTR_FIELD_SLOTS=448, CTR_FIELD_MAX=3072 };
 typedef struct {
     u32 size, start, offset;
-    u16 archive, length;
+    /* Three decimal digits leave room for larger field reads without
+     * growing either of the fixed-size range tables. */
+    u32 archive:10, length:22;
 } CtrFieldRange;
 static struct {
     CtrFieldRange range[CTR_FIELD_SLOTS];
@@ -15,6 +17,14 @@ static struct {
     u32 first, count, next, used, hits, served;
     int active;
 } ctr_field_reads;
+
+/* Party, summary and other full-screen menus unload the field without
+ * starting a battle. Stop filling both field FIFOs until overlay 21 is
+ * loaded again. Menus that leave the field resident need no special IDs. */
+void ctr_field_leave(void)
+{
+    ctr_field_reads.active=0;
+}
 
 void ctr_read_cache_stats(unsigned *hits, unsigned *bytes)
 {

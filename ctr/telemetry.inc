@@ -19,6 +19,7 @@ int ctr_bench_reference;
 unsigned ctr_gpu_captures;
 unsigned ctr_glide_hidden;
 unsigned ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved;
+unsigned ctr_menu_pairs;
 unsigned ctr_tex_checks,ctr_tex_current,ctr_bind_checks,ctr_bind_current;
 unsigned ctr_history_frames;
 unsigned ctr_retry_frames;
@@ -42,6 +43,8 @@ unsigned ctr_block_tests,ctr_block_hits;
 unsigned ctr_cell_tests,ctr_cell_hits;
 unsigned ctr_place_tests,ctr_place_hits,ctr_quad_early,ctr_quad_late,ctr_quad_done;
 unsigned ctr_vista_models,ctr_vista_hits,ctr_vista_shapes,ctr_vista_fallback;
+unsigned ctr_native_shapes,ctr_native_bytes;
+unsigned ctr_layers_drawn[5];
 unsigned ctr_extra_points, ctr_extra_hits, ctr_extra_scroll;
 unsigned ctr_late_queued, ctr_late_done, ctr_late_dropped;
 int ctr_late_skip;
@@ -260,10 +263,22 @@ void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
         ctr_block_tests=ctr_block_hits=0;
         ctr_vista_models=ctr_vista_hits=ctr_vista_shapes=ctr_vista_fallback=0;
     }
-    if (CTR_CREST_ACTIVE) {
-        snprintf(line,sizeof line,"CTR crest bands %u of %u, deferred %u resolved %u\n",
-                 ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved);
+    if (ctr_native_shapes) {
+        snprintf(line,sizeof line,"CTR native map %u shapes, %u list bytes bypassed\n",
+                 ctr_native_shapes,ctr_native_bytes);
         ctr_report_line(line);
+        ctr_native_shapes=ctr_native_bytes=0;
+    }
+    snprintf(line,sizeof line,"CTR layers top %u lower %u uploads %u reuse %u quads %u\n",
+             ctr_layers_drawn[0],ctr_layers_drawn[1],ctr_layers_drawn[2],
+             ctr_layers_drawn[3],ctr_layers_drawn[4]);
+    ctr_report_line(line);
+    memset(ctr_layers_drawn,0,sizeof ctr_layers_drawn);
+    if (CTR_CREST_ACTIVE) {
+        snprintf(line,sizeof line,"CTR crest bands %u of %u, deferred %u resolved %u, GPU menus %u\n",
+                 ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved,ctr_menu_pairs);
+        ctr_report_line(line);
+        ctr_menu_pairs=0;
         ctr_lcd_bands=ctr_lcd_possible=ctr_upload_queued=ctr_upload_resolved=0;
     }
     if (CTR_SUMMIT_ACTIVE) {

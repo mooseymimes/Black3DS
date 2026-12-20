@@ -35,6 +35,17 @@ typedef struct {
     unsigned step,alpha;
 } CtrPanel;
 
+/* The field menu uses BG2 (priority 1) over BG3 (priority 3), with
+ * coefficients 16 and 10. Title and Continue use adjacent priorities. */
+enum { CTR_FIELD_BLEND=4 };
+static u32 ctr_menu_alpha(unsigned mode,u32 first,u32 second)
+{
+    if (mode!=CTR_FIELD_BLEND) return prism_alpha(first,second);
+    u32 result=0xff000000u;
+    g2d_blend_alpha((const u8 *)&first,(const u8 *)&second,16,10,(u8 *)&result);
+    return result;
+}
+
 /* Alpha menus store the first index and either the layer number in
  * the top nibble or a second palette index. Tiled 4bpp index zero is
  * transparent, so visible second indices always have a low nibble. */
@@ -42,7 +53,14 @@ static inline void ctr_panel_pixel(CtrPanel *s,const u32 *colors,unsigned at,
                                    unsigned bg,unsigned p,unsigned a,unsigned obj)
 {
     u32 pixel=colors[obj];
-    if (s->alpha) {
+    if (s->alpha==CTR_FIELD_BLEND) {
+        if (bg&0xf00) {
+            /* A sprite in front of BG3 but behind BG2 blocks its blend. */
+            if (p>1) pixel=colors[bg&255];
+        } else if ((bg>>12)==5 && (a&0x400)) {
+            pixel=ctr_menu_alpha(s->alpha,pixel,colors[bg&255]);
+        } else if (p>(bg>>12)) return;
+    } else if (s->alpha) {
         unsigned priority=(bg&0xf00) ? s->alpha : bg>>12;
         if (p>priority) {
             if (priority!=s->alpha || p!=priority+1) return;
@@ -120,7 +138,7 @@ static int ctr_panel_draw(CtrPanel *s,const u16 *bg,unsigned bands,const u32 *im
     else for (unsigned b=0;b<24;++b) if (bands&(1u<<b)) {
         for (unsigned i=b*2048;i<(b+1)*2048;++i) {
             u32 px=colors[bg[i]&255];
-            if (s->alpha && (bg[i]&0xf00)) px=prism_alpha(px,colors[bg[i]>>8]);
+            if (s->alpha && (bg[i]&0xf00)) px=ctr_menu_alpha(s->alpha,px,colors[bg[i]>>8]);
             memcpy(s->rgba+4*i,&px,4);
         }
     }
@@ -165,9 +183,9 @@ static int ctr_panel_draw(CtrPanel *s,const u16 *bg,unsigned bands,const u32 *im
     return 1;
 }
 
-static int ctr_panel_render(CtrSubImage *s,const u16 *bg,unsigned bands)
+static int ctr_panel_render(CtrSubImage *s,const u16 *bg,unsigned bands,int alpha)
 {
-    CtrPanel panel={s->oam,s->pal,{0},s->rgba,32,0};
+    CtrPanel panel={s->oam,s->pal,{0},s->rgba,32,alpha ? CTR_FIELD_BLEND : 0};
     for (unsigned i=0;i<3;++i)
         if (s->mapped&(1u<<(8+i))) panel.pages[i]=s->pages[8+i];
     return ctr_panel_draw(&panel,bg,bands,NULL);

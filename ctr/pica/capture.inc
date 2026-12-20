@@ -151,7 +151,7 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
     unsigned master=ctr_lcd_brightness(bw_rd16(hw.io+REG_MASTER_BRIGHT));
     PicaTileLayer fg,box,*hud=NULL,*text=NULL;
     unsigned alpha=0x0010;
-    int shade=0, field_obj=0;
+    int shade=0, field_obj=0, field_banner=0;
     PicaBattle planes={0}, *battle=NULL;
     /* Direct graphics without scroll, mosaic, window masks, or captures.
      * Preserve both priority levels for the message box and its glyphs. */
@@ -164,7 +164,20 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
             bw_rd32(hw.io+0x14) || bw_rd32(hw.io+0x18) ||
             !ctr_field_layer(&hw,&fg,0x10) || !ctr_field_layer(&hw,&box,0x1f12)) return 0;
         u32 blend=bw_rd32(hw.io+0x50);
-        if (dc&0x800u) {
+        if ((blend&65535)==0xc1 || (blend&65535)==0x81) {
+            /* Pause can begin before the location banner is dismissed.
+             * Only BG0 is shaded. BG3 at priority one remains in front
+             * of the box (BG2), below both OBJ priorities and BG1. */
+            if (dc&0x800u) {
+                if (bw_rd16(hw.io+14)!=0x0205 || bw_rd32(hw.io+0x1c) ||
+                    !ctr_field_layer(&hw,&planes.bg[2],0x0205)) return 0;
+                field_banner=1;
+            }
+            int amount=bw_rd16(hw.io+REG_BLDY)&31;
+            if (amount>16) amount=16;
+            shade=(blend&0x40) ? -amount : amount;
+            field_obj=1;
+        } else if (dc&0x800u) {
             /* The place-name banner on BG3 sits below BG1 and blends
              * with BG0. Keep the CPU path for overlapping message art. */
             unsigned banner=bw_rd16(hw.io+14);
@@ -173,13 +186,6 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
                 !ctr_field_layer(&hw,&box,banner)) return 0;
             alpha=blend>>16;
             field_obj=banner==0x0204 ? 2 : 1;
-        } else if ((blend&65535)==0xc1 || (blend&65535)==0x81) {
-            /* The pause menu targets only BG0. The tabs, menu arrow
-             * and lower LCD keep their own colors during the fade. */
-            int amount=bw_rd16(hw.io+REG_BLDY)&31;
-            if (amount>16) amount=16;
-            shade=(blend&0x40) ? -amount : amount;
-            field_obj=1;
         } else if (blend==0x04101b44u) {
             alpha=0x0410; /* dialogue box over the 3D scene */
             field_obj=1;
@@ -211,7 +217,10 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
         /* At priority zero BG3 would blend *over* a priority 1 sprite.
          * The direct overlay draw orders sprites above the banner. */
         if (field_obj==2 && planes.obj && planes.priority) return 0;
-        if (planes.obj) battle=&planes;
+        /* Keep the stricter field OBJ validation above. Only then
+         * enable the third texture, which has its own upload surface. */
+        if (field_banner) planes.enabled=4;
+        if (planes.obj || field_banner) battle=&planes;
     } else if (!ctr_empty_obj(&hw,dc)) return 0;
     G2dColor c=bgr555(bw_rd16(hw.pal));
     u32 color=0xff000000u|c.r|((u32)c.g<<8)|((u32)c.b<<16);
@@ -223,7 +232,14 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
      * Work on the independent touch screen while the GPU draws the scene. */
     EngineJobs sub={0};
     sub.hw=&hw; sub.sub_scale=1; sub.sub_out=bottom;
-    ctr_sub_lcd(&sub);
+    /* These two native pages replace every lower pixel. The DS still
+     * runs, and ctr_sub_lcd compares its state again on the first return.
+     * Do not skip either engine when producing feedback or captures. */
+#ifdef __3DS__
+    extern int ctr_lower_covered(void);
+    if (!ctr_lower_covered())
+#endif
+        ctr_sub_lcd(&sub);
     if (sub.sub_rc) {
         extern void pica_cancel_direct(void);
         pica_cancel_direct();
@@ -296,6 +312,9 @@ void ctr_pica_commit(void)
 /* A 1x LCDC bank displaying the previous frame with BG0 as 3D and an
  * optional 4-bpp 256x256 foreground. Other capture modes retain Eidos'
  * full compositor. Preserve the order: display D, blend, then replace D. */
+#if defined(__arm__) && !defined(CTR_NO_MENU_LAYERS)
+#include "system/lcdfast/native.inc"
+#endif
 int ctr_pica_capture(u8 *top, u8 *bottom, int skip)
 {
     extern void pica_history_display(int enable);
@@ -304,6 +323,13 @@ int ctr_pica_capture(u8 *top, u8 *bottom, int skip)
     if (!(cap&0x80000000u)) {
         if (skip) return 0;
         if (ctr_field_screen(top,bottom)) return 1;
+#if defined(__arm__) && !defined(CTR_NO_MENU_LAYERS)
+        if (ctr_native_menu()) {
+            ctr_present_eye(NULL);
+            g_main_blend3d=0;
+            return 1;
+        }
+#endif
         /* One register sample per reporting interval, only for wide scenes
          * that had to be read back for software composition. */
         if (ctr_collect && ctr_scene_wide()) {

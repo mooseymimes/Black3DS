@@ -1,14 +1,17 @@
-/* Xtransceiver's BG2 and BG3 are 256x256 affine tile maps with identity
- * transforms. Decode each visible tile once, preserving the engine's tile
- * flips, avatar overrides and transparent index. No data survives a draw. */
+#include "system/lcdfast/trainer.inc"
+
+/* Decode the Xtransceiver and Trainer Card's identity-mapped 256x256
+ * backgrounds one tile at a time. Keep the engine's tile flips, avatar
+ * overrides and transparent index. No data survives a draw. */
 static int ctr_portrait_tiles(const Engine *e, u32 n, u16 cnt, const u8 *ext,
                               u8 *px, RasMemo *mm)
 {
     G2dAffine m;
     s32 rx, ry;
-    if (!ext || (cnt >> 14) != 1u) return 0;
+    if ((cnt >> 14) != 1u || (!ext && !ctr_trainer_layout(e,n,cnt))) return 0;
     read_affine(e, n, &m, &rx, &ry);
-    if (m.pa != 256 || m.pd != 256 || m.pb || m.pc || rx || ry) return 0;
+    if (m.pa != 256 || m.pd != 256 || m.pb || m.pc || rx || ry)
+        return !ext && ctr_trainer_affine(e,n,cnt,px,mm,m,rx,ry);
 
     const u8 *map = e->bgv + screen_base(e, cnt);
     u32 colors[16][256], ready = 0;
@@ -16,8 +19,8 @@ static int ctr_portrait_tiles(const Engine *e, u32 n, u16 cnt, const u8 *ext,
         for (u32 x = 0; x < SCREEN_W; x += 8) {
             u32 entry = bw_rd16(map);
             map += 2;
-            u32 bank = G2D_SCR_PAL(entry);
-            const u8 *pal = ext + bank * 512;
+            u32 bank = ext ? G2D_SCR_PAL(entry) : 0;
+            const u8 *pal = ext ? ext + bank * 512 : e->bg_pal_raw;
             u32 *lut = colors[bank];
             if (!(ready & (1u << bank))) {
                 ready |= 1u << bank;

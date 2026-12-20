@@ -126,6 +126,7 @@ python3 -B ctr/lab/battle.py "$B/eidos"
 python3 -B ctr/lab/perspective.py "$B/eidos"
 python3 -B ctr/lab/title.py "$B/eidos"
 python3 -B ctr/slots/patch.py "$B/eidos" "$B"
+python3 -B ctr/qol/field.py "$B/eidos"
 cmake -G Ninja -S "$B/eidos" -B "$B/build" -DCMAKE_TOOLCHAIN_FILE="$W/ctr/3ds.cmake" \
     -DCTR_ROOT="$W/ctr" -DALETHEIA_ROOT="$B/aletheia" -DBW_DATA_ROOT="$B/assets/data" \
     -DEIDOS_RELEASE=ON -DEIDOS_SDL=OFF -DEIDOS_BOOT=ON -DEIDOS_OVERLAYS=ALL \

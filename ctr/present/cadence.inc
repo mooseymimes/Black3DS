@@ -1,3 +1,26 @@
+static bool cadence_old_3ds(void)
+{
+#if defined(__3DS__) && (defined(__arm__) || defined(CTR_CADENCE_TEST))
+    bool newer = true;
+    return R_SUCCEEDED(APT_CheckNew3DS(&newer)) && !newer;
+#else
+    return false;
+#endif
+}
+
+#ifndef CTR_BENCHMARK
+/* On a normal Old 3DS launch, budget two updates per field display
+ * without enabling profiling. Keep the explicit capture and timing
+ * modes reproducible on both models, including full-rate controls. */
+static void cadence_init(bool old)
+{
+    diag.enabled = !ctr_netlaunch && file_switch("diagnostics");
+    const bool paired = ctr_netlaunch || file_switch("fps30");
+    diag.measure = diag.enabled || ctr_netlaunch || file_switch("timings");
+    diag.half_rate = paired || (old && !diag.measure);
+}
+#endif
+
 /* A cheap field tick and an expensive visible tick share one budget.
  * Always anchor the start of the pair to the absolute clock. Let the
  * visible tick use slack from the first tick only when previous draws
@@ -5,13 +28,33 @@
 static struct {
     u64 draw_start, lead, last_shown;
     unsigned planned, late, doubles, early;
+    bool old, smooth, paired;
+    unsigned pressure, recovered;
 } cadence;
+
+static void cadence_scene(bool battle,bool smooth)
+{
+    cadence.lead=cadence.draw_start=0;
+    cadence.smooth=battle && smooth && cadence.old && diag.half_rate;
+    cadence.paired=false;
+    cadence.pressure=cadence.recovered=0;
+}
 
 static u64 cadence_wake(u64 before,u64 deadline,unsigned skipped)
 {
     if (!skipped && cadence.draw_start) {
         const u64 end=cadence.draw_start+FRAME_TICKS;
         const u64 extra=before>end ? before-end : 0;
+        /* Only measure a complete rendered tick before sleeping. A
+         * short tick that skipped the LCD cannot prove headroom. */
+        if (cadence.paired) {
+            if (extra<=FRAME_TICKS/8) ++cadence.recovered;
+            else if (cadence.recovered) --cadence.recovered;
+            if (cadence.recovered>=8) {
+                cadence_scene(true,true);
+                return deadline;
+            }
+        }
         const u64 decay=FRAME_TICKS/32;
         cadence.lead=cadence.lead>decay ? cadence.lead-decay : 0;
         if (extra>cadence.lead)
@@ -22,7 +65,7 @@ static u64 cadence_wake(u64 before,u64 deadline,unsigned skipped)
 
 static bool cadence_skip(u64 now,u64 deadline,unsigned skipped,bool battle)
 {
-    const bool pair=diag.half_rate && !battle;
+    const bool pair=diag.half_rate && (!battle || cadence.paired);
     const bool planned=pair && !skipped;
     /* Spread catch-up skips apart. Two in a row change field parity
      * and cost at least three updates between LCD submissions. Retain
@@ -35,6 +78,14 @@ static bool cadence_skip(u64 now,u64 deadline,unsigned skipped,bool battle)
     const u64 limit=skipped ? (overdue ? 3 : 2)*FRAME_TICKS :
                     battle ? 3*FRAME_TICKS/4 : FRAME_TICKS;
     const bool skip=!diag.due && skipped<2 && (planned || now>=deadline+limit);
+    /* A single SD hiccup can cost two consecutive displays. Wait for
+     * sustained misses before giving two battle updates one LCD budget.
+     * Never count planned skips or force a diagnostic capture to wait. */
+    if (battle && cadence.smooth && !pair && !diag.due) {
+        if (skip) cadence.pressure+=2;
+        else if (cadence.pressure) --cadence.pressure;
+        if (cadence.pressure>=8) cadence.paired=true;
+    }
     if (!pair) cadence.lead=0;
     cadence.draw_start=pair && !skip ? now : 0;
     if (diag.measure) {

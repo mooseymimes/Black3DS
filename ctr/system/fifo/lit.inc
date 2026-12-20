@@ -36,10 +36,8 @@ static void ctr_lit_colors(CtrMesh *m, const G3dGx *gx, u32 mask)
 /* GX truncates the dot product BEFORE adding the translation. Cache that
  * exact signed result. A camera pan changes only the four additions.
  * Keep full GX positions for culling, convergence and software fallbacks. */
-static int ctr_lit_submit(G3dGx *gx,CtrMesh *m)
+static void ctr_lit_submit(G3dGx *gx,CtrMesh *m,u32 mask)
 {
-    const u32 mask=G3D_ATTR_LIGHTS(gx->poly_attr_pending);
-    if (!mask) return 0;
     ctr_lit_colors(m,gx,mask);
     CtrLighting *l=m->lighting;
     const fx32 *c=g3d_mtx_stack_clip(&gx->mtx)->m;
@@ -133,7 +131,6 @@ static int ctr_lit_submit(G3dGx *gx,CtrMesh *m)
 #endif
     }
     /* NORMAL also updates the current normal seen by subsequent lists.
-     * ctr_mesh_submit restores colour and the exact command counters. */
+     * ctr_mesh_finish restores colour and the exact command counters. */
     g3d_gx_exec(gx,0x21,&m->points[m->count-1].normal);
-    return 1;
 }

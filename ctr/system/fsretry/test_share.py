@@ -15,7 +15,7 @@ driver = r"""
 #include <stdlib.h>
 #include <string.h>
 static int streams,opens,locked,beside,fail_seek,short_read,fail_alloc;
-static int fail_open,wrong_size;
+static int fail_open,wrong_size,reads,fail_land;
 static FILE *start(const char *path,const char *mode)
 {
     if (fail_open) { fail_open=0; errno=EMFILE; return NULL; }
@@ -34,10 +34,17 @@ static int seek_file(FILE *fp,long pos,int dir)
 static long tell_file(FILE *fp) { return ftell(fp)+wrong_size; }
 static size_t read_file(void *out,size_t len,size_t n,FILE *fp)
 {
+    ++reads;
     if (short_read) { short_read=0; n/=2; }
     return fread(out,len,n,fp);
 }
 static void *allocate(size_t n,size_t len) { return fail_alloc ? NULL : calloc(n,len); }
+static void *try_alloc(size_t n)
+{
+    if (fail_land && n==248*1024) { errno=ENOMEM; return NULL; }
+    return malloc(n);
+}
+#define malloc try_alloc
 #define fopen start
 #define fclose finish
 #define fread read_file
@@ -51,11 +58,13 @@ static void *allocate(size_t n,size_t len) { return fail_alloc ? NULL : calloc(n
 #undef fseek
 #undef ftell
 #undef calloc
+#undef malloc
 
 enum { LENGTH=131072 };
 static const char path[]="data/a/9/9/9",rel[]="a/9/9/9";
 int ctr_bench_reference;
-const char *bw_data_root(void) { return "data"; }
+static const char *root="data";
+const char *bw_data_root(void) { return root; }
 int bw_thread_beside(void) { return beside; }
 int bw_overlay_is_loaded(u32 id) { return 0; }
 void bw_shared_lock(void) { ++locked; }
@@ -207,6 +216,73 @@ static void home(int share)
     reset();
 }
 
+static void large(const char *name,u32 pos,u32 n,int hit,int mask)
+{
+    BwFsRecord r;
+    static u8 out[150001];
+    assert(n<sizeof out && !bw_fs_open(&r,name) && FS_SeekFile(&r,pos,0));
+    int prev=reads;
+    u32 expected=short_read ? n/2 : n;
+    out[expected]=0x91;
+    assert(FS_ReadFile(&r,out,n)==(s32)expected && out[expected]==0x91);
+    assert(FS_GetFilePosition(&r)==pos+expected && reads-prev==1-hit);
+    for (u32 i=0;i<expected;++i) assert(out[i]==(byte_at(pos+i)^mask));
+    assert(FS_CloseFile(&r));
+}
+
+static void field_return(int enabled)
+{
+    const char *map="data/a/2/2/9";
+    BwFsRecord r;
+    ctr_prefetch_overlay(21);
+    assert(!bw_fs_open(&r,path));
+    read_at(&r,100,1600,1600);
+    read_at(&r,7000,6000,6000);
+    large("data/a/0/1/4",152692,38348,0,0);
+    large("data/a/1/7/6",468,63276,0,0);
+    short_read=1;
+    large(map,468,149304,0,0);
+    large(map,468,149304,0,0);
+    ctr_field_leave();
+    ctr_prefetch_overlay(91);
+    /* Each stream of menu requests exceeds the respective FIFO budget. */
+    for (u32 i=0;i<60;++i) {
+        read_at(&r,20000+500*i,1800,1800);
+        read_at(&r,30000+500*i,6200,6200);
+    }
+    ctr_prefetch_overlay(131);
+    large(map,900,149304,0,0);
+    ctr_prefetch_overlay(21);
+    int prev=reads;
+    read_at(&r,100,1600,1600);
+    read_at(&r,7000,6000,6000);
+    if (CTR_BROOK_ACTIVE && CTR_STRIDE_ACTIVE) assert(reads==prev);
+    assert(FS_CloseFile(&r));
+    for (int battle=0;battle<2;++battle) {
+        if (battle) {
+            ctr_prefetch_overlay(93);
+            large(map,468,149304,0,0);
+            ctr_prefetch_overlay(21);
+        }
+        large("data/a/0/1/4",152692,38348,enabled,0);
+        large("data/a/1/7/6",468,63276,enabled,0);
+        large(map,468,149304,enabled,0);
+    }
+    large("mods/a/2/2/9",468,149304,0,255);
+    large("data/extra/a/2/2/9",468,149304,0,255);
+    large(map,468,149304,enabled,0);
+    root="copy";
+    large("copy/a/2/2/9",468,149304,0,255);
+    large("copy/a/2/2/9",468,149304,enabled,255);
+    root="data";
+    large(map,468,149304,0,0);
+    large(map,470,149304,0,0);
+    large(map,470,149306,0,0);
+    large(map,470,149505,0,0);
+    large(map,470,149306,enabled,0);
+    reset();
+}
+
 int main(int argc,char **argv)
 {
     int active=atoi(argv[1]);
@@ -279,6 +355,10 @@ int main(int argc,char **argv)
     assert(FS_CloseFile(&files[0]));
     reset();
     home(active);
+    fail_land=argc>4;
+    field_return(CTR_BROOK_ACTIVE && !fail_land);
+    printf("%s: field return, short reads, path isolation and %s passed\n",
+           argv[3],fail_land ? "allocation fallback" : "range boundaries");
     printf("%s: HOME parks, retries, exact sizes and independent resume passed\n",argv[3]);
     printf("%s: independent windows, page fallback, retries, mod swap, 64 readers on %d stream(s)\n",
            argv[3],active ? 1 : SLOT_BLOCK);
@@ -302,6 +382,12 @@ with tempfile.TemporaryDirectory() as tmp:
         path = work/name
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(data)
+    land = bytes((i*37 + (i>>7)*13 + (i>>15)) & 255 for i in range(200000))
+    for name in ('data/a/0/1/4', 'data/a/1/7/6', 'data/a/2/2/9',
+                 'mods/a/2/2/9', 'data/extra/a/2/2/9', 'copy/a/2/2/9'):
+        path = work/name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(land if name.startswith('data/a/') else bytes(x ^ 255 for x in land))
     env = os.environ.copy()
     env.pop('EIDOS_NO_FILE_CACHE', None)
     extra = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-no-pie'] if os.getenv('SANITIZE') else []
@@ -314,3 +400,6 @@ with tempfile.TemporaryDirectory() as tmp:
         for active, reference, label in cases:
             subprocess.run([work/'driver', str(active), str(reference), label],
                            cwd=work, env=env, check=True)
+            if active:
+                subprocess.run([work/'driver', str(active), str(reference), label, 'fail'],
+                               cwd=work, env=env, check=True)

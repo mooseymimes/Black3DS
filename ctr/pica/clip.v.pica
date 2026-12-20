@@ -10,12 +10,13 @@
 .fvec translation
 .fvec texOffset
 .bool resident
+.bool widePose
 .constf scale(0.000244140625, 0.000244140625, 0.0001220703125, 0.000244140625)
 .constf bounds(0.01875, 0.0, 0.0, 0.0)
 .constf norm(0.00392156862745, 0.00392156862745, 0.00392156862745, 0.0322580645161)
 .proc main
     ifu resident
-        ; Mono only. Each object-space vertex selects three raw GX rows.
+        ; Each object-space vertex selects three raw GX rows.
         ; Z-W is constant for the batch. Round down before rescaling.
         mova a0.x, v1.zzzz
         mov r3.z, fixedDepth.xxxx
@@ -24,6 +25,21 @@
         dp4 r3.w, pose[a0.x+2], v0
         flr r3, r3
         mul r3, scale, r3
+        ifu widePose
+            ; v1.z is a bone offset, not the ordinary stereo selector.
+            ; Apply the same limit and pivot curve to perspective meshes.
+            mul r0.x, eye.xxxx, r3.xxxx
+            mul r2.xyz, limits, r3.wwww
+            add r1.x, eye.zzzz, -r3.wwww
+            add r1.y, limits.wwww, -r2.zzzz
+            min r1.x, r1.xxxx, r1.yyyy
+            mul r1.x, eye.wwww, r1.xxxx
+            max r1.x, r2.xxxx, r1.xxxx
+            min r1.x, r2.yyyy, r1.xxxx
+            slt r0.w, bounds.yyyy, r3.wwww
+            mul r1.x, r1.xxxx, r0.wwww
+            add r3.x, r0.xxxx, r1.xxxx
+        .end
     .else
         ; eye.xy select the X scale (or an explicit alternate X in test meshes).
         ; eye.zw are the convergence plane and signed parallax per unit of W.

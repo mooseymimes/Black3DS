@@ -80,15 +80,19 @@ int main(void)
         stream_line("CTR benchmark requires isolated town fixture\n");
         return startup_error("Benchmark needs the town test save in\nBlack3DS/benchmark/saves/.");
     }
+    ctr_sd_log=1;
     const char *log=ctr_bench_reference ? PROFILE "/reference.log" : PROFILE "/atlas.log";
 #else
+    /* fps30 controls scheduling only. Do not open, create or truncate
+     * the SD log for normal launches or for a 3dslink-only session. */
+    ctr_sd_log=!access("timings",R_OK) || (!ctr_netlaunch && !access("diagnostics",R_OK));
     const char *log=ROOT "/boot.log";
 #endif
-    if (!freopen(log, "w", stderr)) {
+    if (ctr_sd_log && !freopen(log, "w", stderr)) {
         stream_line("CTR cannot open boot.log for writing. Check SD card.\n");
         return startup_error("Cannot write boot.log.\nCheck the SD card.");
     }
-    setvbuf(stderr, NULL, _IONBF, 0);
+    if (ctr_sd_log) setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "Black3DS heap=%lu KiB linear=%lu KiB\n",
             envGetHeapSize()/1024, envGetLinearHeapSize()/1024);
     mkdir(PROFILE "/saves", 0777);
@@ -117,24 +121,22 @@ int main(void)
         args[argc++] = ROOT "/input.txt";
     }
 #endif
-    /* Keep capture sessions synchronous. A normal untimed SD launch
-     * never allocates a reporting thread. */
-    bool timed=ctr_netlaunch;
-#ifdef CTR_BENCHMARK
-    timed=true;
-#else
-    if (!timed && access("diagnostics",R_OK))
-        timed=!access("fps30",R_OK) || !access("timings",R_OK);
+    /* Keep capture sessions synchronous. Wireless-only reports never
+     * allocate a thread or submit writes to the local stream. */
+    if (CTR_CADENCE_ACTIVE && ctr_sd_log
+#ifndef CTR_BENCHMARK
+        && (ctr_netlaunch || access("diagnostics",R_OK))
 #endif
-    if (CTR_CADENCE_ACTIVE && timed) report_start();
+    ) report_start();
     int result = black_game_main(argc, args);
     sprint_stop();
     ctr_flush_load_events();
     report_stop();
     fprintf(stderr, "Boot returned %d\n", result);
     if (result) {
-        stream_line("CTR game initialization failed. Check the local boot.log.\n");
-        return startup_error("Game initialization failed.\nSee Black3DS/boot.log.");
+        stream_line("CTR game initialization failed. Enable timings for an SD log.\n");
+        return startup_error(ctr_sd_log ? "Game initialization failed.\nSee Black3DS/boot.log." :
+                             "Game initialization failed.\nEnable timings for an SD log.");
     }
     return 0;
 }

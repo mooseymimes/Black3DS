@@ -54,6 +54,7 @@ static const u8 *ctr_sub_render(EngineJobs *j, unsigned *version)
     /* Check the old layout before updating the snapshot. Its page
      * comparison also invalidates the menu background on tile edits. */
     int reuse=menu && s.valid && ctr_menu_layout(s.regs)==menu &&
+        (menu!=CTR_FIELD_MENU || bw_rd16(s.regs+REG_BLDCNT)==bw_rd16(regs+REG_BLDCNT)) &&
         (s.mapped&menu)==menu && !memcmp(s.regs+0x10,regs+0x10,16) &&
         (menu!=CTR_BATTLE_AFFINE || !memcmp(s.regs+0x30,regs+0x30,16));
     int reuse_pixels=CTR_PANEL_ACTIVE && reuse && previous_panel;

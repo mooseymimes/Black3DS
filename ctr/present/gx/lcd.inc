@@ -10,30 +10,33 @@
 extern void C3Di_RenderQueueWaitDone(void) __attribute__((weak));
 
 static struct {
-    C3D_FrameBuf fb;
+    C3D_FrameBuf fb, lower_fb;
     C3D_BufInfo buffers;
     PicaVertex *quads;
     C3D_Tex tiled, view;
     u32 *upload, *pending;
     bool own_color, failed, upload_failed;
-    bool queued_transfer, dirty_quads;
+    bool queued_transfer, dirty_quads, lower_pending;
     int x, y, w, h, tw, th;
     unsigned views;
 } lcd;
 
-static void lcd_transfer(u32 *dst)
+static void lcd_transfer_height(u32 *dst,unsigned height)
 {
-    const u32 dim = GX_BUFFER_DIM(240,400);
+    const u32 dim = GX_BUFFER_DIM(240,height);
     C3D_SyncDisplayTransfer(lcd.fb.colorBuf, dim, dst, dim,
         GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
         GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8));
 }
 
+static void lcd_transfer(u32 *dst) { lcd_transfer_height(dst,400); }
+
 void gx_lcd_finish(void)
 {
     if (!lcd.pending) return;
     if (lcd.queued_transfer) C3Di_RenderQueueWaitDone();
-    else lcd_transfer(lcd.pending);
+    else lcd_transfer_height(lcd.pending,lcd.lower_pending ? 320 : 400);
+    lcd.lower_pending=false;
     lcd.queued_transfer = false;
     lcd.pending = NULL;
 }
@@ -72,6 +75,8 @@ static bool lcd_open(void)
     C3D_FrameBufAttrib(&lcd.fb,240,400,false);
     C3D_FrameBufColor(&lcd.fb,color,GPU_RB_RGBA8);
     C3D_FrameBufDepth(&lcd.fb,NULL,GPU_RB_DEPTH24);
+    lcd.lower_fb=lcd.fb;
+    C3D_FrameBufAttrib(&lcd.lower_fb,240,320,false);
     lcd.quads = linearAlloc(30*sizeof(PicaVertex));
     if (!lcd.quads) return false;
     BufInfo_Init(&lcd.buffers);
@@ -86,6 +91,20 @@ static bool lcd_open_upload(void)
     if (lcd.upload_failed || !lcd_open()) return false;
     if (lcd.upload) return true;
     lcd.upload_failed = true;
+    /* One atlas for both software screens. If the larger allocation
+     * fails, keep the original single-screen path and lower CPU blit. */
+    if (CTR_PRISM_ACTIVE) {
+        lcd.upload=linearAlloc(256*384*4);
+        if (lcd.upload) {
+            if (C3D_TexInitVRAM(&lcd.tiled,256,512,GPU_RGBA8) ||
+                C3D_TexInit(&lcd.tiled,256,512,GPU_RGBA8)) {
+                lcd.upload_failed=false;
+                return true;
+            }
+            linearFree(lcd.upload);
+            lcd.upload=NULL;
+        }
+    }
     lcd.upload = linearAlloc(256*240*4);
     if (!lcd.upload) return false;
     if (!C3D_TexInitVRAM(&lcd.tiled,256,256,GPU_RGBA8) &&
@@ -134,7 +153,11 @@ static unsigned lcd_vertices(int x,int y,int w,int h,int tw,int th,unsigned view
     lcd.x=x; lcd.y=y; lcd.w=w; lcd.h=h;
     lcd.tw=tw; lcd.th=th; lcd.views=views;
     lcd.dirty_quads=true;
-    if (!views) return lcd_packed_quads(lcd.quads,w);
+    if (!views) {
+        unsigned count=lcd_packed_quads(lcd.quads,w);
+        if (th==512) lcd_half_height(lcd.quads,count);
+        return count;
+    }
     for (unsigned i=0;i<views;++i)
         lcd_quad(lcd.quads+6*i,0,0,1,1,x,y+h*(int)i,w,h,tw,th);
     return 6*views;
@@ -180,6 +203,7 @@ static int lcd_draw(C3D_Tex *tex, unsigned rows, unsigned count, int wide, void 
     C3D_TexSetFilter(&lcd.view,GPU_NEAREST,GPU_NEAREST);
     C3D_TexSetWrap(&lcd.view,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
     C3D_TexBind(0,&lcd.view);
+    const bool pair=rows==384;
     if (right) {
         /* Both eye quads live in the same stable buffer. Queue the first
          * transfer before reusing the 240x400 target for the second eye.
@@ -187,15 +211,23 @@ static int lcd_draw(C3D_Tex *tex, unsigned rows, unsigned count, int wide, void 
         C3D_DrawArrays(GPU_TRIANGLES,0,6);
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
         lcd_transfer(dst);
+        if (pair) {
+            /* The upper transfer has consumed the shared render target.
+             * Rotate and scale the touch screen into exactly 240x320. */
+            C3D_SetFrameBuf(&lcd.lower_fb);
+            C3D_SetViewport(0,0,240,320);
+            C3D_SetScissor(GPU_SCISSOR_DISABLE,0,0,240,320);
+        }
         C3D_DrawArrays(GPU_TRIANGLES,6,6);
     } else {
         C3D_DrawArrays(GPU_TRIANGLES,0,count);
     }
     lcd.pending = right ? right : dst;
+    lcd.lower_pending=pair;
     lcd.queued_transfer = CTR_PRISM_ACTIVE && C3Di_RenderQueueWaitDone;
     if (lcd.queued_transfer) {
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
-        lcd_transfer(lcd.pending);
+        lcd_transfer_height(lcd.pending,pair ? 320 : 400);
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
 
@@ -209,6 +241,10 @@ static int lcd_draw(C3D_Tex *tex, unsigned rows, unsigned count, int wide, void 
     return 1;
 }
 
+#ifdef __arm__
+#include "menu.inc"
+#endif
+
 int gx_lcd_submit_texture(C3D_Tex *tex, int x, int y, int w, int h, int wide, void *dst)
 {
     if (!dst || !tex || !tex->data || C3D_TexGetType(tex) != GPU_TEX_2D ||
@@ -219,7 +255,7 @@ int gx_lcd_submit_texture(C3D_Tex *tex, int x, int y, int w, int h, int wide, vo
     return lcd_draw(tex,0,n,wide,dst,NULL,LCD_WAIT);
 }
 
-/* The direct wide renderer stacks both eyes at the top of a 512² texture. */
+/* The direct wide renderer stacks both eyes at the top of a 512x512 texture. */
 static int lcd_direct_view(C3D_Tex *tex, unsigned width, unsigned height, void *left, void *right,
                            unsigned mode)
 {
@@ -253,8 +289,19 @@ static int lcd_cpu_eye(const u8 *src, unsigned width, void *dst)
 {
     unsigned rows = lcd_pack((u8 *)lcd.upload,src,width);
     GSPGPU_FlushDataCache(lcd.upload,256*rows*4);
-    unsigned n = lcd_vertices(0,0,width,192,256,256,0);
+    unsigned n = lcd_vertices(0,0,width,192,256,lcd.tiled.height,0);
     return lcd_draw(&lcd.tiled,rows,n,width == 320,dst,NULL,LCD_WAIT);
+}
+
+int gx_lcd_menu(const u8 *top,const u8 *bottom,void *upper,void *lower)
+{
+    if (!top || !bottom || !upper || !lower || upper==lower || fx.previous_image ||
+        !lcd_open_upload() || lcd.tiled.height!=512) return 0;
+    lcd_pack((u8 *)lcd.upload,top,256);
+    lcd_pack((u8 *)(lcd.upload+256*192),bottom,256);
+    GSPGPU_FlushDataCache(lcd.upload,256*384*4);
+    unsigned n=lcd_vertices(0,0,256,192,256,512,2);
+    return lcd_draw(&lcd.tiled,384,n,0,upper,lower,LCD_WAIT);
 }
 
 int gx_lcd_submit(const u8 *src, const u8 *right, unsigned width,

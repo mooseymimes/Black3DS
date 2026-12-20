@@ -92,6 +92,23 @@ def lcd_layers(src):
         }
     }
 """ + anchor)
+    party = '#include "system/lcdfast/party.inc"'
+    if party not in src:
+        anchor = "    if (prism_main(e,out6) && prism_continue(e,rgba)) {"
+        if src.count(anchor)!=1 or src.count(prism)!=1:
+            raise RuntimeError("Unexpected party compositor entry")
+        src = src.replace(prism, prism + "\n" + party)
+        src = src.replace(anchor, """    if (prism_main(e,out6) && ctr_party_screen(e,rgba)) {
+        if (rgba3d) g_main_blend3d=0;
+        return 0;
+    }
+""" + anchor)
+    if "ctr_scroll_menu(e,rgba,out6)" not in src:
+        anchor = "    if (prism_main(e,out6) && ctr_party_screen(e,rgba)) {"
+        if src.count(anchor)!=1:
+            raise RuntimeError("Unexpected scrolling menu entry")
+        src = src.replace(anchor, """    if (CTR_PRISM_ACTIVE && !e->main && ctr_scroll_menu(e,rgba,out6)) return 0;
+""" + anchor)
     return src
 
 

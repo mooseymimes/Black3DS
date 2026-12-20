@@ -15,12 +15,84 @@ void ctr_brook_overlay_stats(unsigned *hits, unsigned *bytes)
     ctr_brook_hits=ctr_brook_bytes=0;
 }
 
-/* Only the four field images with a single full copy range qualify.
- * Limit the total to 414592 bytes, separate from battle and small files.
+/* Full-copy field, party and summary overlays. Keep immutable file bytes
+ * only, before relocation and BSS, for up to 484576 bytes on demand.
  * The existing OvlFile owns them, so forget/override also frees them. */
 static const struct { u32 id, size; } ctr_field_images[] = {
-    {18,36160}, {20,17312}, {21,354304}, {230,6816}
+    {18,36160}, {20,17312}, {21,354304}, {230,6816}, {91,35648}, {131,34336}
 };
+
+/* Only the game thread resolves overlay locations or updates OvlFile.
+ * A pending image is NULL until the background archive reader has a
+ * complete, unrelocated copy. A demand load or override permanently
+ * closes this slot, even if a slow SD read is still in progress. */
+static struct {
+    u32 id, size;
+    char path[128];
+    u8 *pending;
+} ctr_menu_images[] = {{.id=91,.size=35648}, {.id=131,.size=34336}};
+static u8 ctr_menu_closed;
+
+static u8 *ctr_menu_image_take(u32 id,const char *path)
+{
+    for (unsigned i=0;i<sizeof ctr_menu_images/sizeof *ctr_menu_images;++i) {
+        if (ctr_menu_images[i].id!=id || !ctr_menu_images[i].path[0]) continue;
+        u8 *src=__atomic_exchange_n(&ctr_menu_images[i].pending,&ctr_menu_closed,__ATOMIC_ACQ_REL);
+        if (src && src!=&ctr_menu_closed) {
+            if (path && !strcmp(path,ctr_menu_images[i].path)) return src;
+            free(src);
+        }
+        break;
+    }
+    return NULL;
+}
+
+void ctr_menu_image_release(void)
+{
+    for (unsigned i=0;i<sizeof ctr_menu_images/sizeof *ctr_menu_images;++i)
+        ctr_menu_image_take(ctr_menu_images[i].id,NULL);
+}
+
+void ctr_menu_image_plan(void)
+{
+    if (!CTR_BROOK_ACTIVE || bw_lang_active()) return;
+    for (unsigned i=0;i<sizeof ctr_menu_images/sizeof *ctr_menu_images;++i) {
+        u32 id=ctr_menu_images[i].id;
+        const BwOverlayDesc *d=bw_overlay_desc(id);
+        if (!d || d->ram_size!=ctr_menu_images[i].size || g_files[id].tried || g_files[id].bytes)
+            continue;
+        char rel[64];
+        snprintf(rel,sizeof rel,"%s/y9_%04lu.bin",
+                 (d->compressed&0x01000000u) ? "overlays_dec" : "overlays",(unsigned long)id);
+        if (extract_path(ctr_menu_images[i].path,sizeof ctr_menu_images[i].path,rel))
+            ctr_menu_images[i].path[0]=0;
+    }
+}
+
+void ctr_menu_image_fill(void)
+{
+    for (unsigned i=0;i<sizeof ctr_menu_images/sizeof *ctr_menu_images;++i) {
+        if (!ctr_menu_images[i].path[0] ||
+            __atomic_load_n(&ctr_menu_images[i].pending,__ATOMIC_ACQUIRE)) continue;
+        const u32 size=ctr_menu_images[i].size;
+        u8 *bytes=malloc(size);
+        if (!bytes) continue;
+        FILE *fp=fopen(ctr_menu_images[i].path,"rb");
+        u32 offset=0;
+        while (fp && offset<size) {
+            u32 length=size-offset;
+            if (length>32768) length=32768;
+            if (fread(bytes+offset,1,length,fp)!=length) break;
+            offset+=length;
+        }
+        int ok=offset==size && fgetc(fp)==EOF && !ferror(fp);
+        if (fp) fclose(fp);
+        u8 *expected=NULL;
+        if (!ok || !__atomic_compare_exchange_n(&ctr_menu_images[i].pending,&expected,bytes,0,
+                                                 __ATOMIC_RELEASE,__ATOMIC_RELAXED))
+            free(bytes);
+    }
+}
 
 static void ctr_release_field_images(void)
 {
@@ -53,6 +125,7 @@ static void ctr_prepare_retry(unsigned error)
 {
     ctr_release_idle_archives();
     if (error == ENOMEM) {
+        ctr_menu_image_release();
         if (CTR_BROOK_ACTIVE) ctr_release_field_images();
         ctr_release_decoded_textures();
     }
@@ -90,6 +163,19 @@ int ctr_copy_overlay(u32 id, u32 offset, u32 size, u8 *dst)
              (d->compressed & 0x01000000u) ? "overlays_dec" : "overlays",
              (unsigned long)id);
     if (extract_path(path, sizeof(path), rel)) return 0;
+    if (keep && (id==91 || id==131)) {
+        u8 *copy=ctr_menu_image_take(id,path);
+        if (copy) {
+            memcpy(dst,copy,size);
+            f->bytes=copy;
+            f->size=size;
+            f->tried=1;
+            f->ctr_hold=CTR_HOLD_FIELD;
+            ++ctr_brook_hits;
+            ctr_brook_bytes+=size;
+            return 1;
+        }
+    }
     unsigned error = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
         errno = 0;

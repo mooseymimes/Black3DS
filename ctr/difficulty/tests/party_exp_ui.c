@@ -75,11 +75,12 @@ static void press(unsigned key, int x, int y)
     CtrInput held=fresh, release={0};
     graphics_poll(&fresh);
     assert(!fresh.buttons && !fresh.touch);
-    bool share=difficulty.share, open=difficulty.open;
-    unsigned row=difficulty.row;
+    bool share=difficulty.share, open=difficulty.open, more=difficulty.more;
+    unsigned row=difficulty.row, flags=difficulty.flags, option=difficulty.option;
     graphics_poll(&held);
     assert(!held.buttons && !held.touch && difficulty.share==share &&
-           difficulty.open==open && difficulty.row==row);
+           difficulty.open==open && difficulty.row==row && difficulty.more==more &&
+           difficulty.flags==flags && difficulty.option==option);
     graphics_poll(&release);
 }
 
@@ -162,16 +163,91 @@ static void preferences(void)
     assert(access("graphics.cfg",F_OK));
 }
 
+static void quality_of_life(void)
+{
+    const u8 on[]={'D','I','F','3',3,252,1,254,15,240};
+    assert(!ctr_qol_auto_run() && !ctr_qol_instant_text() && !ctr_qol_fast_exp() && !ctr_qol_battle());
+    key(G_R);
+    tap(157,117);
+    assert(!difficulty.more);
+    tap(158,110);
+    assert(difficulty.more && difficulty.option==0);
+    key(G_UP);
+    assert(difficulty.option==QOL_BATTLE);
+    key(G_LEFT);
+    key(G_DOWN);
+    assert(difficulty.option==0 && difficulty.flags==8);
+    tap(188,12);
+    assert(!difficulty.more);
+    key(G_L);
+    assert(difficulty.more && difficulty.flags==8);
+    key(G_B);
+    assert(!ctr_qol_battle());
+    key(G_R);
+    key(G_L);
+    assert(!difficulty.flags && difficulty.option==0);
+    tap(5,QOL_TOP);
+    tap(250,QOL_TOP);
+    tap(6,QOL_TOP-1);
+    tap(249,QOL_TOP+QOL_STEP*QOL_ROWS);
+    assert(!difficulty.flags && !difficulty.share);
+    key(G_Y);
+    key(G_DOWN);
+    key(G_RIGHT);
+    tap(6,QOL_TOP+2*QOL_STEP);
+    tap(249,QOL_TOP+4*QOL_STEP-1);
+    assert(difficulty.option==QOL_TEXT);
+    tap(143,QOL_TOP+4*QOL_STEP);
+    assert(difficulty.flags==15 && difficulty.share && !qol_flags && !ctr_party_exp);
+    key(G_UP);
+    FILE *capture=fopen("qol.rgba","wb");
+    assert(capture && fwrite(graphics_lower(background),1,sizeof lower_panel,capture)==sizeof lower_panel);
+    assert(!fclose(capture));
+    key(G_A);
+    check_config(on,sizeof on);
+    assert(ctr_qol_auto_run() && ctr_qol_instant_text() && ctr_qol_fast_exp() && ctr_qol_battle());
+    qol_flags=0;
+    difficulty_init();
+    assert(qol_flags==15 && ctr_difficulty==3 && ctr_party_exp);
+    key(G_R);
+    key(G_Y);
+    key(G_A);
+    difficulty_init();
+    assert(!ctr_qol_fast_exp() && !ctr_party_exp && qol_flags==15);
+    assert(!rename(name,"difficulty.bak"));
+    difficulty_init();
+    assert(qol_flags==15);
+    assert(!rename("difficulty.bak",name));
+    for (unsigned i=0;i<=sizeof on;++i) {
+        u8 bad[sizeof on+1]={0};
+        memcpy(bad,on,sizeof on);
+        bad[i]^=1;
+        write_config(bad,sizeof on+(i==sizeof on));
+        difficulty_init();
+        assert(!ctr_difficulty && !ctr_party_exp && !qol_flags);
+    }
+    for (unsigned mask=0;mask<=QOL_FLAGS;++mask) {
+        u8 buf[]={'D','I','F','3',1,254,1,254,mask,255-mask};
+        write_config(buf,sizeof buf);
+        difficulty_init();
+        assert(ctr_qol_fast_exp()==!!(mask&1) && ctr_qol_auto_run()==!!(mask&2));
+        assert(ctr_qol_instant_text()==!!(mask&4) && ctr_qol_battle()==!!(mask&8));
+    }
+}
+
 static void render_all(void)
 {
     static u8 cached[sizeof lower_panel];
     difficulty.open=true;
-    for (unsigned mask=0; mask<128; ++mask) {
+    for (unsigned mask=0; mask<128+QOL_ROWS*64; ++mask) {
+        difficulty.more=mask>=128;
+        difficulty.option=difficulty.more ? (mask-128)/64 : 0;
+        difficulty.flags=difficulty.more ? (mask&15) : 0;
         difficulty.row=mask&3;
         ctr_difficulty=(mask>>2)&3;
         difficulty.failed=!!(mask&16);
         difficulty.qol=!!(mask&32);
-        difficulty.share=!!(mask&64);
+        difficulty.share=!!(mask&(difficulty.more ? 32 : 64));
         memcpy(cached,graphics_lower(background),sizeof cached);
         memset(panel,0,sizeof lower_panel);
         difficulty_page();
@@ -180,10 +256,44 @@ static void render_all(void)
     }
 }
 
+static void popup_bands(void)
+{
+    static u8 source[sizeof lower_panel], reference[sizeof lower_panel];
+    unsigned revision[24]={0},native[24];
+    page.idle=true;
+    page.open=difficulty.open=false;
+    for (unsigned i=0;i<96;++i) {
+        unsigned band=i%24;
+        source[band*8192+i]^=123;
+        ++revision[band];
+        ctr_difficulty=(i/15)%4;
+        page.failed=(i/23)%2;
+        panel_source_bands=revision;
+        graphics_lower(source);
+        assert(panel_display_bands==panel_revisions);
+        memcpy(native,panel_revisions,sizeof native);
+        memcpy(reference,graphics_lower(source),sizeof reference);
+        assert(!memcmp(native,panel_revisions,sizeof native));
+        if (i%8==7) {
+            panel_source_bands=NULL;
+            assert(!memcmp(reference,graphics_lower(source),sizeof reference));
+            assert(!panel_display_bands);
+        }
+        if (i%13==6) {
+            difficulty.open=true;
+            graphics_lower(source);
+            difficulty.open=false;
+            assert(!memcmp(reference,graphics_lower(source),sizeof reference));
+        }
+    }
+}
+
 int main(void)
 {
     valid_and_corrupt();
     preferences();
+    quality_of_life();
     render_all();
-    puts("Party EXP preferences, legacy files, cancel, retry, touch bounds and 128 menu states passed.");
+    popup_bands();
+    puts("QoL and Party EXP preferences, legacy files, cancel, retry, touch bounds and 448 menu states passed.");
 }

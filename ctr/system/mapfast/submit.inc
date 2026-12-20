@@ -22,6 +22,19 @@ static inline void ctr_map_consumed(u32 header,u32 need,u32 have)
 #include "system/mapfast/short.inc"
 #endif
 
+static inline void ctr_map_material(const u32 *args)
+{
+    if (g3d_light_dif_amb(&g_hw.light,args[0])) set_color((u16)(args[0]&0x7fffu));
+    g3d_light_spe_emi(&g_hw.light,args[1]);
+    g_hw.gx.poly_attr_pending=args[2];
+    g_hw.gx.teximage=args[4];
+    g_hw.gx.pltt_base=args[5];
+}
+
+#ifdef CTR_NATIVE_MAP
+#include "system/mapfast/native.inc"
+#endif
+
 static inline int ctr_map_registers(u32 cmd,const u32 *args,u32 words)
 {
 #ifndef CTR_MESH_REFERENCE
@@ -43,11 +56,7 @@ static inline int ctr_map_registers(u32 cmd,const u32 *args,u32 words)
         g_hw.gx.mtx.mode=args[17]&3u;
     } else if (cmd==0x00293130u && words==6 && args[3]==0x00002b2au) {
         ctr_map_consumed(cmd,1,0);
-        if (g3d_light_dif_amb(&g_hw.light,args[0])) set_color((u16)(args[0]&0x7fffu));
-        g3d_light_spe_emi(&g_hw.light,args[1]);
-        g_hw.gx.poly_attr_pending=args[2];
-        g_hw.gx.teximage=args[4];
-        g_hw.gx.pltt_base=args[5];
+        ctr_map_material(args);
     } else return 0;
     g_hw.gx.commands+=3;
     publish_stat();

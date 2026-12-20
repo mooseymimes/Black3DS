@@ -3,6 +3,11 @@ from pathlib import Path
 import sys
 
 
+# Local-only variant of the 0x2a EXP message. Its two arguments carry
+# recipient count and combined EXP instead of a single battle ID and EXP.
+EXP_SUMMARY = "0x802a"
+
+
 def hook(path):
     text = path.read_text()
     if any(s in text for s in ("ctr_battle_reset", "ctr_battle_choose", "ctr_ai_reveal")):
@@ -58,7 +63,38 @@ def hook(path):
         anchor = "      expTable[j].exp = BTL_SERVER_FLOW_CalcLevelScaledExp(t, expTable[j].exp, lvl, lvl2);"
         replace(anchor, anchor + """
       if ((benchMask & (1u << j)) && expTable[j].exp > 1) expTable[j].exp /= 2;""")
+
+        # Group only ordinary announcements for one defeated opponent.
+        # Leave every bonus message, EV/EXP command and level-up path intact.
+        anchor = "    const struct Entry_p11 *entry;\n    u32 remaining;"
+        replace(anchor, anchor + """
+    extern int ctr_team_exp_enabled(void);
+    extern int ctr_qol_fast_exp(void);
+    u32 ctrCount = 0, ctrTotal = 0;
+    if (ctr_team_exp_enabled() && ctr_qol_fast_exp() && BTL_MAIN_GetCompetitor(flow->mainModule) <= 1) {
+        for (i = 0; i < 6; ++i) {
+            entry = &expTable[i];
+            if (!entry->value || entry->flag) continue;
+            a = BTL_SLOT_GetPoke(party, (u8)i);
+            if (BTL_POKEPARAM_GetValue(a, 15) >= 100) continue;
+            ++ctrCount;
+            ctrTotal += entry->value;
+        }
+    }""")
+        anchor = "        BTL_SERVER_CMD_PushVariable(flow->cmdQueue, 0x5a, (u16)cmd, k, value, 0xffff0000);"
+        replace(anchor, """        if (entry->flag || ctrCount < 2) {
+    """ + anchor + f"""
+        }} else if (ctrTotal) {{
+            BTL_SERVER_CMD_PushVariable(flow->cmdQueue, 0x5a, {EXP_SUMMARY}, (int)ctrCount, ctrTotal, 0xffff0000);
+            ctrTotal = 0;
+        }}""")
     elif path.name == "btl_client.c":
+        anchor = "        BTLV_CORE_PrintSideMessage(client->view, args[0], (u32 *)(args + 1));"
+        replace(anchor, f"""        if (args[0] == {EXP_SUMMARY}) {{
+            extern void ctr_exp_summary(struct BtlvCore *, u32, u32);
+            ctr_exp_summary(client->view, args[1], args[2]);
+        }} else
+    """ + anchor)
         anchor = "int BTL_CLIENT_StepAutoChooseActions(BtlClient *client, u32 *state)\n{"
         replace(anchor, """extern int ctr_battle_switching(BtlClient *);
 extern int ctr_battle_choose(BtlClient *, const u8 *);

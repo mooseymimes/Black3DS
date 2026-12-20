@@ -118,6 +118,46 @@ static void settings_background(void)
     }
 }
 
+static void difficulty_footer(const char *help)
+{
+    if (difficulty.failed) help="SAVE FAILED. CHECK YOUR SD CARD.";
+    label(128-3*(int)strlen(help),154,help,1,difficulty.failed ? RGB8(162,34,29) : INK);
+    bevel(6,170,99,19,3,RGB8(49,55,67));
+    cap(27,"A"); label(48,176,"APPLY",1,SKY);
+    bevel(112,170,99,19,3,RGB8(49,55,67));
+    cap(130,"B"); label(151,176,"CANCEL",1,PAPER);
+}
+
+static void qol_page(void)
+{
+    static const char *names[QOL_ROWS]={
+        "PARTY EXP SHARE","QUICK EXP MESSAGES","AUTO-RUN","INSTANT TEXT","SMOOTH BATTLES"};
+    static const char *hints[QOL_ROWS]={
+        "FOUGHT 100%   BENCH 50%",
+        "SHORTEN TEAM EXP MESSAGES.",
+        "WITH RUNNING SHOES HOLD B TO WALK.",
+        "SHOW TEXT AT ONCE. KEEP PROMPTS.",
+        "OLD 3DS - STEADIER DURING EFFECTS."};
+    label(6,4,"QUALITY OF LIFE",2,PAPER);
+    graphics_tab(188,62,"L  BACK",true);
+    for (unsigned i=0;i<QOL_ROWS;++i) {
+        int y=QOL_TOP+i*QOL_STEP;
+        bool focus=difficulty.option==i;
+        bool on=i==QOL_SHARE ? difficulty.share : !!(difficulty.flags&qol_bit(i));
+        bool inactive=i==QOL_QUICK_EXP && !difficulty.share;
+        bevel(6,y+1,244,21,4,RGB8(155,165,175));
+        bevel(6,y,244,21,4,INK);
+        bevel(8,y+2,240,17,3,focus ? SKY : RGB8(64,68,75));
+        label(15,y+7,names[i],1,focus ? INK : inactive ? SILVER : PAPER);
+        bevel(162,y+3,84,15,3,INK);
+        arrow(171,y+10,-1,focus ? SKY : SILVER);
+        arrow(235,y+10,1,focus ? SKY : SILVER);
+        label(on ? 198 : 195,y+7,on ? "ON" : "OFF",1,on && !inactive ? SKY : SILVER);
+    }
+    difficulty_footer(difficulty.option==QOL_QUICK_EXP && !difficulty.share ?
+                      "REQUIRES PARTY EXP SHARE." : hints[difficulty.option]);
+}
+
 static void difficulty_page(void)
 {
     static const char *names[]={"ORIGINAL","SMART","HARD","EXPERT"};
@@ -130,6 +170,7 @@ static void difficulty_page(void)
         "SMARTER AI WITH NEW MOVES AND ITEMS.",
         "HARD MODE WITH BETTER PREDICTIONS."};
     settings_background();
+    if (difficulty.more) { qol_page(); return; }
     level_bars(10,5,difficulty.row,SKY,RGB8(80,86,97));
     label(36,4,"DIFFICULTY",2,PAPER);
     label(174,8,"NOW",1,SILVER);
@@ -147,19 +188,16 @@ static void difficulty_page(void)
         label(174-3*(int)strlen(details[i]),cy-3,details[i],1,active);
     }
     label(10,114,"QUALITY OF LIFE",1,INK);
-    box(105,117,143,1,RGB8(116,126,137));
+    box(105,117,47,1,RGB8(116,126,137));
+    bevel(158,110,92,15,3,INK);
+    label(177,114,"L  MORE",1,SKY);
+    arrow(237,117,1,SKY);
     bevel(6,EXP_TOP,244,20,4,INK);
     bevel(8,EXP_TOP+2,240,16,3,difficulty.qol ? SKY : RGB8(64,68,75));
     label(15,EXP_TOP+7,"Y  PARTY EXP SHARE",1,difficulty.qol ? INK : PAPER);
     bevel(174,EXP_TOP+3,72,14,3,INK);
     label(201,EXP_TOP+7,difficulty.share ? "ON" : "OFF",1,difficulty.share ? SKY : SILVER);
-    const char *help=difficulty.failed ? "SAVE FAILED. CHECK YOUR SD CARD." :
-        difficulty.qol ? "LEFT/RIGHT   FOUGHT 100%   BENCH 50%" : hints[difficulty.row];
-    label(128-3*(int)strlen(help),154,help,1,difficulty.failed ? RGB8(162,34,29) : INK);
-    bevel(6,170,99,19,3,RGB8(49,55,67));
-    cap(27,"A"); label(48,176,"APPLY",1,SKY);
-    bevel(112,170,99,19,3,RGB8(49,55,67));
-    cap(130,"B"); label(151,176,"CANCEL",1,PAPER);
+    difficulty_footer(difficulty.qol ? "LEFT/RIGHT   FOUGHT 100%   BENCH 50%" : hints[difficulty.row]);
 }
 
 static void graphics_page(void)
@@ -250,37 +288,70 @@ static void draw_title_panels(void)
 }
 #endif
 
+/* The native pages and the DS lower engine have independent revisions.
+ * The popup only covers the final three 8-row bands. Keep its image
+ * private so the DS renderer can continue to reuse its own clean tiles. */
+static const unsigned *panel_source_bands, *panel_display_bands;
+static unsigned panel_revisions[24];
 static const u8 *graphics_lower(const u8 *src)
 {
-    static unsigned last;
+    static unsigned last, source_seen[24], footer;
+    static bool popup;
+    panel_display_bands=NULL;
 #ifdef CTR_LAB
     if (title_panel_visible()) {
         last=0;
+        popup=false;
         draw_title_panels();
         return (const u8 *)panel;
     }
 #endif
-    if (!page.idle) return src;
+    if (!page.idle) { popup=false; return src; }
+    unsigned state;
     if (difficulty.open) {
         /* Graphics rows use only the low 27 bits of the cache key. */
-        unsigned state=0x80000000u | (difficulty.failed ? 16u : 0u) | (difficulty.qol<<5)
-            | (difficulty.share<<6) | (ctr_difficulty<<2) | difficulty.row;
+        state=0x80000000u | (difficulty.failed ? 16u : 0u) | (difficulty.qol<<5)
+            | (difficulty.share<<6) | (ctr_difficulty<<2) | difficulty.row
+            | (difficulty.more<<7) | (difficulty.option<<8) | (difficulty.flags<<11);
         if (last!=state) difficulty_page();
-        last=state;
     } else if (page.open) {
-        unsigned state = 1 + page.row + (page.failed ? ROWS : 0);
+        state = 1 + page.row + (page.failed ? ROWS : 0);
         for (unsigned i=0; i<ROWS; ++i) state=(state<<2)|page.value[i];
         if (last!=state) graphics_page();
-        last=state;
     } else {
         last=0;
-        memcpy(panel,src,sizeof(lower_panel));
-        pause_buttons();
-        if (page.failed) {
-            box(27,172,75,15,RGB8(48,52,60));
-            label(32,176,"SAVE FAILED",1,RGB8(255,128,120));
+        unsigned key=ctr_difficulty*2u+page.failed;
+        bool draw=!popup || footer!=key;
+        if (panel_source_bands) {
+            for (unsigned i=0;i<24;++i) {
+                if (popup && source_seen[i]==panel_source_bands[i] && !(i>=21 && draw))
+                    continue;
+                memcpy(panel+i*8,src+i*8*256*4,8*256*4);
+                source_seen[i]=panel_source_bands[i];
+                ++panel_revisions[i];
+                if (i>=21) draw=true;
+            }
+            panel_display_bands=panel_revisions;
+        } else {
+            memcpy(panel,src,sizeof(lower_panel));
+            draw=true;
         }
+        if (draw) {
+            pause_buttons();
+            if (page.failed) {
+                box(27,172,75,15,RGB8(48,52,60));
+                label(32,176,"SAVE FAILED",1,RGB8(255,128,120));
+            }
+        }
+        popup=panel_source_bands!=NULL;
+        footer=key;
+        return (const u8 *)panel;
     }
+    if (last!=state)
+        for (unsigned i=0;i<24;++i) ++panel_revisions[i];
+    last=state;
+    popup=false;
+    panel_display_bands=panel_revisions;
     return (const u8 *)panel;
 }
 

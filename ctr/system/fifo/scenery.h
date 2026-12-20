@@ -29,13 +29,17 @@ typedef struct {
 #ifdef CTR_ATLAS
     /* Offsets are into the original GX stream, never into growable memory. */
     u32 visible,slot,triangles;
-    u8 cached,all,draw,groups;
+    u8 cached,all,draw,groups,movable;
 #endif
 } CtrScenery;
 static struct {
     CtrScenery span[CTR_SCENERY_SPANS];
     u8 reject[CTR_SCENERY_FACES];
     u32 n,valid;
+#ifdef CTR_ATLAS
+    u8 visible_pan[CTR_SCENERY_SPANS];
+    u32 pan_count,pan_mask;
+#endif
 } ctr_scenery;
 
 #ifdef __3DS__
@@ -55,6 +59,8 @@ static unsigned ctr_atlas_runs,ctr_atlas_reused,ctr_atlas_copied;
 static unsigned ctr_glide_hidden;
 #endif
 static u32 ctr_atlas_compact(CtrScenery *,G3dGeom *,u32,u32,u32 *,u32 *);
+static void ctr_pan_restore(CtrScenery *,G3dVertex *);
+static void ctr_pan_materialize(const G3dGeom *,const G3dPoly *);
 #endif
 
 static void ctr_scenery_restore(void);
@@ -66,4 +72,7 @@ static void ctr_scenery_finish(int retained)
      * layout, an incomplete draw or an empty swap into the next frame. */
     ctr_scenery.valid=retained ? ctr_scenery.n : 0;
     ctr_scenery.n=0;
+#ifdef CTR_ATLAS
+    ctr_scenery.pan_count=ctr_scenery.pan_mask=0;
+#endif
 }

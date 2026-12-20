@@ -27,6 +27,7 @@ typedef struct {
     u16 *elements;
     unsigned base;
 #endif
+    float shift;
 } CtrLateSpan;
 static struct {
     CtrLateSpan spans[128];
@@ -71,6 +72,7 @@ static void ctr_late_finish(void)
             *out=(PicaVertex){v.x*(1.f/4096),v.y*(1.f/4096),
                              ((float)v.z-(float)v.w)*(1.f/8192),v.w*(1.f/4096),
                              v.s*s->du,1.f-v.t*s->dv,
+                             s->shift ? s->shift*(v.w*(1.f/4096)) :
                              s->stereo && v.perspective==1 && v.w>0 ? 1.f : 0.f,
                              v.r,v.g,v.b,s->alpha};
         }

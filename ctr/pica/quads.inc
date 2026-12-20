@@ -46,8 +46,8 @@ static void ctr_sprite_quad(const G3dVertex *src,unsigned flip,unsigned base,uns
     }
     PicaVertex *out=ctr_sprint_quads.buffer+base;
     u16 *dst=ctr_sprint_quads.elements+index;
-    if (!shift && ctr_late.active && ctr_late.n<sizeof(ctr_late.spans)/sizeof(*ctr_late.spans)) {
-        ctr_late.spans[ctr_late.n++]=(CtrLateSpan){out,du,dv,4,alpha,stereo,dst,base};
+    if (ctr_late.active && ctr_late.n<sizeof(ctr_late.spans)/sizeof(*ctr_late.spans)) {
+        ctr_late.spans[ctr_late.n++]=(CtrLateSpan){out,du,dv,4,alpha,stereo,dst,base,shift};
         ctr_late.total+=4;
         if (ctr_collect) { ctr_late_queued+=4; ++ctr_quad_late; }
         for (unsigned k=0;k<4;k++) {
@@ -89,13 +89,18 @@ static unsigned ctr_quad_stream(const G3dGeom *g,unsigned i,int wide,int crop,in
     const int sprite=CTR_SPRINT_ACTIVE && ctr_sprint_quads.buffer==buffer &&
         ctr_sprint_quads.elements==elements && (first->teximage&0xc00f0000u)==0x400f0000u &&
         (first->attr&0xffffu)==0xc0u;
+    /* Fading MCSS cells use different polygon IDs. After GX sorting,
+     * the PICA draw uses just the face, depth and alpha state. Coalesce
+     * adjacent cells in place without crossing any state change or
+     * reordering an interleaved shadow. */
+    const u32 attr_mask=sprite ? ~0x3f000000u : ~0u;
     if (shift && !sprite) return 0;
     unsigned j=i;
     do {
         const G3dPoly *p=g->polys+j;
         const u32 *ix=g->idx+p->first;
         if (p->teximage!=first->teximage || p->pltt_base!=first->pltt_base ||
-            p->attr!=first->attr || p->count-3u>1u ||
+            ((p->attr^first->attr)&attr_mask) || p->count-3u>1u ||
             (wide && crop!=!g->verts[ix[0]].ctr_perspective)) break;
         unsigned at=ix[0];
         if (p->count!=4 || ((at^start)&3u) || at+3>=g->n_verts ||
@@ -121,7 +126,7 @@ static unsigned ctr_quad_stream(const G3dGeom *g,unsigned i,int wide,int crop,in
         /* The next swap can overwrite GX immediately. Only the raw seven
          * words per corner survive, stored in the regular vertex buffer.
          * Index positions are reserved now but left untouched on a drop. */
-        ctr_late.spans[ctr_late.n++]=(CtrLateSpan){out,du,dv,count,alpha,stereo,dst,base};
+        ctr_late.spans[ctr_late.n++]=(CtrLateSpan){out,du,dv,count,alpha,stereo,dst,base,0};
         ctr_late.total+=count;
         if (ctr_collect) { ctr_late_queued+=count; ctr_quad_late+=count/4; }
         for (unsigned q=i;q<j;q++,out+=4) {

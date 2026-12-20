@@ -38,9 +38,18 @@ def native_exp(game, scratch):
     assert unit.read_text() == patched
     calc = (game / "btl_calc.c").read_text()
     pokemon = (game / "btl_pokeparam.c").read_text()
+    bridge = (here.parent / "bridge.c").read_text()
+    client = scratch / "btl_client.c"
+    original_client = (game / client.name).read_text()
+    client.write_text(original_client)
+    hook(client)
+    patched_client = client.read_text()
+    assert definition(patched_client, "BTL_CLIENT_StepGiveExp") == definition(original_client, "BTL_CLIENT_StepGiveExp")
     share = "BTL_SERVER_FLOW_CalcPartyExpShares"
     units = [
-        definition((here.parent / "bridge.c").read_text(), "ctr_team_exp_enabled"),
+        definition(bridge, "ctr_team_exp_enabled"),
+        definition(bridge, "ctr_exp_summary"),
+        definition(patched_client, "BTL_CLIENT_StepShowSideMessage"),
         definition(pokemon, "BTL_POKEPARAM_IsFainted"),
         definition(pokemon, "BTL_POKEPARAM_IsAbleToBattle"),
         definition(calc, "BTL_CALC_CalcDefeatExp"),
@@ -85,6 +94,7 @@ def main():
         test("party_exp_ui")
         if args.capture:
             save_page(args.capture, (scratch / "party-exp.rgba").read_bytes())
+            save_page(args.capture.with_name(args.capture.stem+"-qol.png"), (scratch / "qol.rgba").read_bytes())
         if not args.ui_only:
             source = Path(os.environ.get("ALETHEIA_SOURCE", here.parents[3] / "aletheia-main"))
             native_exp(source / "src/game/ov093", scratch)

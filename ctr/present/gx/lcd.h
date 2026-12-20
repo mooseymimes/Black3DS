@@ -11,6 +11,9 @@ int gx_lcd_top(const unsigned char *src, const unsigned char *right, unsigned wi
 int gx_lcd_submit(const unsigned char *src, const unsigned char *right, unsigned width,
                   void *dst_l, void *dst_r);
 void gx_lcd_finish(void);
+/* Two full 256x192 DS screens, one upload and two LCD transfers. */
+int gx_lcd_menu(const unsigned char *top,const unsigned char *bottom,
+                void *upper,void *lower);
 
 #ifdef __3DS__
 #include <citro3d.h>

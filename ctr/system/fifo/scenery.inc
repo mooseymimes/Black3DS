@@ -93,6 +93,28 @@ static void ctr_pan_restore(CtrScenery *s,G3dVertex *v)
     s->deferred=0;
 }
 
+#ifdef CTR_ATLAS
+/* An ordinary draw can gather several consecutive lists with matching
+ * materials. Repair all pending lists with that texture before the first
+ * CPU read, even if the draw starts in a different list. A software
+ * fallback after sorting needs positions only, never polygon restoration. */
+static inline u32 ctr_pan_bit(u32 texture)
+{
+    return 1u<<((texture*0x9e3779b9u)>>27);
+}
+
+static void ctr_pan_materialize(const G3dGeom *g,const G3dPoly *p)
+{
+    if (!ctr_scenery.pan_mask || (p && !(ctr_scenery.pan_mask&ctr_pan_bit(p->teximage))))
+        return;
+    for (u32 i=0;i<ctr_scenery.pan_count;++i) {
+        CtrScenery *s=ctr_scenery.span+ctr_scenery.visible_pan[i];
+        if (s->deferred && (!p || s->texture==p->teximage))
+            ctr_pan_restore(s,g->verts+s->base);
+    }
+}
+#endif
+
 static int ctr_scenery_outside(const CtrScenery *s)
 {
     const fx32 *b=s->bounds,*t=s->shift;
@@ -210,12 +232,31 @@ static CtrScenery *ctr_scenery_start(G3dGx *gx,const CtrMesh *m,const fx32 *shif
     if (!atlas_layout || !basis) s->groups=0;
 #endif
     if (s->summary) s->measured=1;
-    /* Only defer an already initialized, wholly rejected range. The
-     * immutable layout must still match and view selection must not
-     * need its individual positions. Late narrow/capture paths restore
-     * the positions and polygon descriptors together. */
-    s->deferred=!stored && basis && *topology && s->hidden && s->measured;
+    /* Hidden lists need no CPU positions for culling. In mono a pair of
+     * translated samples may prove the view before a full measurement.
+     * Captures and narrow views restore positions and descriptors together. */
+    s->deferred=!stored && basis && *topology && s->hidden &&
+        (s->measured || (CTR_STRIDEPAN_ACTIVE && !eidos3ds_depth));
     if (s->deferred && ctr_collect) ctr_pan_deferred+=s->count;
+#ifdef CTR_ATLAS
+    /* Opaque lists don't need translucent depth keys. Partial lists must
+     * have valid object-space boxes and go through atlas compaction,
+     * which clips against this frame's translation. The GPU slot must
+     * still pass every live check in ctr_rigid_stage. */
+    if (CTR_STRIDEPAN_ACTIVE && atlas_layout && !stored && material &&
+        s->movable && (s->interior || s->groups) && !s->hidden &&
+        s->first+s->polys<=CTR_SCENERY_FACES && s->indices<=32768 && s->polys>=4 &&
+        G3D_ATTR_ALPHA(s->attr)==31 &&
+        (s->measured || !eidos3ds_depth)) {
+        const G3dPoly p={0,3,s->attr,s->texture,s->palette};
+        if (!ctr_translucent(&p)) {
+            s->deferred=1;
+            ctr_scenery.visible_pan[ctr_scenery.pan_count++]=i;
+            ctr_scenery.pan_mask|=ctr_pan_bit(s->texture);
+        }
+    }
+    s->movable=0;
+#endif
     s->omitted=0;
     *reuse=((stored || s->deferred) ? CTR_KEEP_POSITION : 0) | (material ? CTR_KEEP_MATERIAL : 0);
     if (stored && material && ctr_collect)
@@ -252,10 +293,23 @@ static void ctr_scenery_batches(G3dGx *gx,const CtrMesh *m,CtrScenery *s,int top
     gx->batch_count=gx->batch_open=0;
 }
 
+/* The backing array may still be anchored to a much earlier camera.
+ * Translate just the sampled point, with the same wrapping additions as
+ * ctr_pan_restore. Leave the anchor untouched for the next camera move. */
+static inline CtrViewStats ctr_pan_sample(const CtrScenery *s,const G3dVertex *v)
+{
+    if (!s->deferred) return ctr_view_measure(v,1);
+    G3dVertex point=*v;
+    point.x=(s32)((u32)v->x+s->shift[0]-s->stored[0]);
+    point.y=(s32)((u32)v->y+s->shift[1]-s->stored[1]);
+    point.z=(s32)((u32)v->z+s->shift[2]-s->stored[2]);
+    point.w=(s32)((u32)v->w+s->shift[3]-s->stored[3]);
+    return ctr_view_measure(&point,1);
+}
+
 /* A subset can prove a mono scene is wide. Side flags only accumulate
  * and increasing farthest by N can raise the threshold by at most N.
- * An inconclusive sample always takes the complete path. Never sample
- * a deferred position, since it belongs to a previous camera. */
+ * An inconclusive sample always takes the complete path. */
 static int ctr_mono_wide(const G3dGeom *g,CtrViewStats *proof)
 {
     unsigned summarized=0,reused=0;
@@ -265,12 +319,12 @@ static int ctr_mono_wide(const G3dGeom *g,CtrViewStats *proof)
             if (s->summary) summarized+=s->count;
             else reused+=s->count;
             ctr_view_add(proof,&s->view);
-        } else if (s->count && !s->deferred) {
+        } else if (s->count) {
             const G3dVertex *v=g->verts+s->base;
-            CtrViewStats sample=ctr_view_measure(v,1);
+            CtrViewStats sample=ctr_pan_sample(s,v);
             ctr_view_add(proof,&sample);
             if (s->count>1) {
-                sample=ctr_view_measure(v+s->count-1,1);
+                sample=ctr_pan_sample(s,v+s->count-1);
                 ctr_view_add(proof,&sample);
             }
         }
@@ -289,6 +343,16 @@ static int ctr_mono_wide(const G3dGeom *g,CtrViewStats *proof)
 static int ctr_scenery_view(const G3dGeom *g,int direct)
 {
     if (!direct || !g->n_polys || !ctr_scenery.n) return ctr_begin_view(g,direct);
+#ifdef __3DS__
+    /* The diagnostic hash reads every submitted position after sorting,
+     * even those of lists entirely outside the current view. */
+    if (hw3d_env(HW3D_ENV_DEBUG_G3D_HASH)) {
+        for (u32 i=0;i<ctr_scenery.n;++i) {
+            CtrScenery *s=ctr_scenery.span+i;
+            if (s->deferred) ctr_pan_restore(s,g->verts+s->base);
+        }
+    }
+#endif
     if (CTR_STRIDEPAN_ACTIVE && !eidos3ds_depth && g->n_polys>=1024) {
         CtrViewStats proof={.closest=INT32_MAX};
         if (ctr_collect) ++ctr_drift_checks;
@@ -306,6 +370,9 @@ static int ctr_scenery_view(const G3dGeom *g,int direct)
             ctr_view_add(&total,&gap);
         }
         if (!s->measured) {
+            /* A mono margin proof can skip whole lists. If the proof
+             * failed, measure this one at the actual camera position. */
+            if (s->deferred) ctr_pan_restore(s,g->verts+s->base);
             s->view=ctr_view_measure(g->verts+s->base,s->count);
             s->measured=1;
         } else if (ctr_collect) {

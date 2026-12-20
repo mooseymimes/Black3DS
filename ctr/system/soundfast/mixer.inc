@@ -58,6 +58,19 @@ static inline s16 ctr_pcm16(s64 sum, int master)
 #endif
 }
 
+/* The narrow mixer proves the combined accumulator fits in s32. Shift
+ * the 7-bit master once per block so ARM11 can use the signed high word
+ * of the product directly. The wide mixer still needs its 64-bit path. */
+static inline s16 ctr_narrow_pcm16(s32 sum, s32 master_shifted)
+{
+    const s32 value = (s32)(((s64)sum * master_shifted) >> 32);
+#if defined(__arm__) && defined(__ARM_FEATURE_SAT)
+    return (s16)__builtin_arm_ssat(value, 16);
+#else
+    return (s16)clip16(value);
+#endif
+}
+
 /* The music banks use ADPCM voices. During a run with no loop points or
  * end events, each nibble needs just one lookup. Pack the signed delta
  * above the next row offset (89 rows of 16 possible nibbles). */
@@ -286,6 +299,20 @@ void ctr_resample_words(Chan *c, CtrStereo32 *restrict mix, u32 n, int pan, u32 
     s32 samples[CTR_WORD_LIMIT + 1] __attribute__((uninitialized));
     ctr_stage_words(c, samples, ticks);
     if (native & 4u) {
+        /* A fixed timer advances by floor(inc) or ceil(inc) per frame.
+         * Exactly n ticks in n frames therefore means contiguous PCM,
+         * including slightly detuned instruments with no skipped tick. */
+        if (ticks == n && c->volume) {
+            const int gain=c->volume << (16-ctr_div[c->shift]);
+            const int left=128-pan;
+            for (u32 f=0; f<n; ++f) {
+                const s32 level=ctr_gain_level(gain,samples[f]);
+                mix[f].l+=level*left;
+                mix[f].r+=level*pan;
+            }
+            c->acc=(u32)c->acc + n*(u32)c->inc;
+            return;
+        }
         ctr_sprint_words(c, mix, n, pan, samples);
         return;
     }
@@ -637,9 +664,10 @@ static int ctr_adpcm_block(s16 *out, u32 n)
         const int pan = g_hw.master_pan >= 0 ? g_hw.master_pan : c->pan;
         ctr_mix_irregular(c, mix, NULL, n, 128 - pan, pan);
     }
+    const s32 master_shifted = g_hw.master << 11;
     for (u32 f = 0; f < n; ++f) {
-        out[2*f] = ctr_pcm16(mix[f].l + (pair ? helper[f].l : 0), g_hw.master);
-        out[2*f+1] = ctr_pcm16(mix[f].r + (pair ? helper[f].r : 0), g_hw.master);
+        out[2*f] = ctr_narrow_pcm16(mix[f].l + (pair ? helper[f].l : 0), master_shifted);
+        out[2*f+1] = ctr_narrow_pcm16(mix[f].r + (pair ? helper[f].r : 0), master_shifted);
     }
     return 1;
 }

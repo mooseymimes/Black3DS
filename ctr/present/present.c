@@ -32,6 +32,7 @@ static unsigned lower_misses;
 static const u8 *cached_lower;
 static unsigned cached_version, matched_version;
 static const unsigned *cached_bands;
+static void ctr_reset_bands(void);
 
 void ctr_present_lower(const unsigned char *pixels, unsigned version, const unsigned *bands)
 {
@@ -62,6 +63,10 @@ unsigned ctr_water_tick;
 #endif
 #ifdef __3DS__
 int ctr_wants_pixels(void) { return diag.enabled && (diag.due || !diag.wide); }
+int ctr_lower_covered(void)
+{
+    return page.idle && (difficulty.open || page.open) && !ctr_wants_pixels();
+}
 extern int pica_lcd_field(void *, void *);
 extern int pica_try_lcd_field(void *, void *);
 extern int ctr_encounter_view(const u8 *, const u8 **, const u8 **);
@@ -240,15 +245,18 @@ int ctr_present_poll(CtrInput *input)
 #endif
     if (!diag.checked) {
         diag.checked = true;
+        const bool old=cadence_old_3ds();
+        cadence.old=old;
+#if defined(__3DS__) && defined(__arm__)
+        ctr_sprint_old=old;
+#endif
 #ifdef CTR_BENCHMARK
         diag.enabled=false;
         diag.half_rate=diag.measure=true;
         memcpy(page.value,graphics_defaults,ROWS);
         graphics_set();
 #else
-        diag.enabled = !ctr_netlaunch && file_switch("diagnostics");
-        diag.half_rate = ctr_netlaunch || file_switch("fps30");
-        diag.measure = diag.enabled || diag.half_rate || file_switch("timings");
+        cadence_init(old);
 #if defined(__3DS__) || defined(CTR_TEST_GRAPHICS)
         graphics_init();
 #endif
@@ -257,15 +265,17 @@ int ctr_present_poll(CtrInput *input)
         ctr_collect = diag.measure;
 #endif
         if (diag.enabled) fprintf(stderr, "CTR diagnostics enabled, reached the frame loop\n");
-        if (diag.half_rate) fprintf(stderr, "CTR 30 fps field target, 60 fps battle target\n");
+        if (diag.measure && diag.half_rate)
+            fprintf(stderr, "CTR 30 fps field target, 60 fps battle target\n");
     }
     /* Wait on the absolute DS clock even on ticks with no buffer swap.
      * Otherwise a fast scene at half refresh would run the game twice as fast.
      * Poll the pad after sleeping so input is as current as possible. */
+    const bool was_paired=cadence.paired;
     if (deadline) {
         u64 before = svcGetSystemTick();
         u64 wake=deadline;
-        if (CTR_CADENCE_ACTIVE && diag.half_rate && !diag.battle)
+        if (CTR_CADENCE_ACTIVE && diag.half_rate && (!diag.battle || cadence.paired))
             wake=cadence_wake(before,deadline,skipped);
 #ifdef __3DS__
         /* Let the streaming code use at most one chunk of genuine slack.
@@ -346,12 +356,21 @@ int ctr_present_poll(CtrInput *input)
     /* Input, logic, GX swaps, display captures and audio still run on every
      * tick. Skip at most two presentations even if a scene is badly behind. */
     if (CTR_CADENCE_ACTIVE && diag.measure && diag.frame%300==1) now=svcGetSystemTick();
-    if (!deadline || now > deadline + 12 * FRAME_TICKS) {
+    const bool reset_clock=!deadline || now > deadline + 12 * FRAME_TICKS;
+    if (reset_clock || transition) {
+#if defined(__3DS__) && !defined(CTR_BENCHMARK)
+        cadence_scene(battle,ctr_qol_battle());
+#else
+        cadence_scene(battle,false);
+#endif
+    }
+    if (reset_clock) {
         deadline = now;
         skipped = 0;
         cadence.lead=0;
         lower_valid[0] = lower_valid[1] = NULL;
         lower_misses = 0;
+        ctr_reset_bands();
     }
     if (CTR_SPRINT_ACTIVE && transition) {
         /* The previous tick loaded or released the battle modules.
@@ -366,9 +385,13 @@ int ctr_present_poll(CtrInput *input)
         input->skip = !diag.due && skipped < 2 &&
             ((diag.half_rate && !battle && !skipped) || now >= deadline + FRAME_TICKS);
 #ifdef __3DS__
+    if (diag.measure && was_paired!=cadence.paired)
+        ctr_event("battle paired",cadence.paired,diag.frame);
     /* A normal half-rate field tick can supply the next displayed frame.
      * Defer on a catch-up skip or during a full-rate battle instead. */
     ctr_late_skip=input->skip && (battle || (!skipped && now>=deadline+FRAME_TICKS));
+#else
+    (void)was_paired;
 #endif
     skipped = input->skip ? skipped + 1 : 0;
     if (skipped == 2 && now > deadline + 3 * FRAME_TICKS)
@@ -463,34 +486,21 @@ void ctr_present_home_init(void)
 }
 #endif
 
-/* newlib memcmp checks one word per iteration on ARM11. Compare a cache
- * line at a time. memcpy keeps the source alignment/aliasing unrestricted. */
-static bool lower_matches(const u8 *src)
-{
-    for (unsigned i = 0; i < 256 * 192; i += 8) {
-        u32 diff = 0;
-        #pragma GCC unroll 8
-        for (unsigned j = 0; j < 8; ++j) {
-            u32 word;
-            memcpy(&word, src + 4 * (i + j), sizeof(word));
-            diff |= word ^ lower_image[i + j];
-        }
-        if (diff) return false;
-    }
-    return true;
-}
-
 static bool update_lower(u32 *dst, const u8 *src)
 {
     /* Only a verified sub-engine snapshot has a version. A native menu
      * or a normal software frame still goes through the pixel comparison. */
     const unsigned version = src == cached_lower ? cached_version : 0;
-    if (CTR_CREST_ACTIVE && version && cached_bands) {
+    if (CTR_CREST_ACTIVE) {
         lower_valid[0]=lower_valid[1]=NULL;
         lower_misses=matched_version=0;
-        return ctr_blit_bands(dst,src,cached_bands);
+#if defined(__3DS__) || defined(CTR_TEST_GRAPHICS)
+        if (src==(const u8 *)lower_panel && panel_display_bands)
+            return ctr_update_bands(dst,src,panel_display_bands);
+#endif
+        return ctr_update_bands(dst,src,version ? cached_bands : NULL);
     }
-    if (CTR_CREST_ACTIVE) ctr_band_buffers[0].address=ctr_band_buffers[1].address=NULL;
+    ctr_reset_bands();
     const bool same = version && version == matched_version;
     matched_version = version;
     /* Animated menus can make the snapshot more expensive than the blit.
@@ -503,7 +513,7 @@ static bool update_lower(u32 *dst, const u8 *src)
         blit(dst, src, 256, 0);
         return true;
     }
-    if (!lower_valid[0] || (!same && !lower_matches(src))) {
+    if (!lower_valid[0] || (!same && !lower_matches(src,0,256*192))) {
         memcpy(lower_image, src, sizeof(lower_image));
         lower_valid[0] = dst;
         lower_valid[1] = NULL;
@@ -521,7 +531,7 @@ static bool update_lower(u32 *dst, const u8 *src)
 }
 
 #ifdef __3DS__
-static bool lcd_queued;
+static bool lcd_queued, layers_queued;
 static unsigned retry_views;
 static int gx_enabled=-1;
 
@@ -554,6 +564,47 @@ static void wait_screen(unsigned screen, GSPGPU_Event event)
         gspWaitForEvent(event,false);
     CTR_END(METRIC_SWAP,start);
 }
+
+#ifdef __arm__
+#include "gx/menu.h"
+int ctr_menu_allowed(void)
+{
+    if (!CTR_PRISM_ACTIVE || lcd_queued || retry_views || cached_lower || page.idle ||
+        ctr_wants_pixels() ||
+#ifdef CTR_LAB
+        title_panel_visible() ||
+#endif
+        !(bw_overlay_is_loaded(91) || bw_overlay_is_loaded(131) ||
+          bw_overlay_is_loaded(70) || bw_overlay_is_loaded(110) ||
+          bw_overlay_is_loaded(67) || bw_overlay_is_loaded(211))) return 0;
+    if (gx_enabled<0) gx_enabled=!file_switch("cpulcd");
+    static int layers=-1;
+    if (layers<0) layers=!file_switch("cpulayers");
+    return gx_enabled && layers;
+}
+
+int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
+{
+    wait_screen(GSP_SCREEN_TOP,GSPGPU_EVENT_VBlank0);
+    wait_screen(GSP_SCREEN_BOTTOM,GSPGPU_EVENT_VBlank1);
+    gfxSet3D(false);
+    void *top=gfxGetFramebuffer(GFX_TOP,GFX_LEFT,NULL,NULL);
+    void *bottom=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,NULL,NULL);
+    if (!gx_menu_draw(p,upper,vertices,top,bottom)) return 0;
+    lcd_queued=layers_queued=true;
+    /* Neither software backbuffer snapshot covers the two GPU transfers. */
+    ctr_reset_bands();
+    lower_valid[0]=lower_valid[1]=NULL;
+    lower_misses=matched_version=0;
+    if (ctr_collect) for (unsigned i=0;i<2;++i) {
+        ++ctr_layers_drawn[i];
+        ctr_layers_drawn[2]+=p[i].uploads;
+        ctr_layers_drawn[3]+=!p[i].uploads;
+        ctr_layers_drawn[4]+=1+2*p[i].dual+p[i].rolling+p[i].objects+p[i].gx;
+    }
+    return 1;
+}
+#endif
 
 /* Called after reading the new capture, before packing it into VRAM.
  * A NULL source permits only the previous GPU image. If it is missing,
@@ -626,7 +677,30 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #ifdef __3DS__
     if (gx_enabled<0) gx_enabled=!file_switch("cpulcd");
     u64 lcd_start=CTR_START();
-    const bool gpu = lcd_queued || (gx_enabled &&
+    bool menu_pair=layers_queued;
+    layers_queued=false;
+#ifdef __arm__
+    /* A dense animation or fade has already invalidated both software
+     * backbuffers. Keep sparse updates on the cheaper band path. Never
+     * queue a lower transfer while its previous swap is pending. */
+    if (CTR_PRISM_ACTIVE && CTR_CREST_ACTIVE && gx_enabled && !lcd_queued &&
+        ctr_band_bypass && !left && !right && !cached_lower && !page.idle &&
+        !gspIsPresentPending(GSP_SCREEN_BOTTOM) &&
+#ifdef CTR_LAB
+        !title_panel_visible() &&
+#endif
+        (bw_overlay_is_loaded(91) || bw_overlay_is_loaded(131) ||
+         bw_overlay_is_loaded(70) || bw_overlay_is_loaded(110) ||
+         bw_overlay_is_loaded(67) || bw_overlay_is_loaded(211))) {
+        void *lower=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,NULL,NULL);
+        menu_pair=gx_lcd_menu(top,bottom,l,lower);
+        if (menu_pair) {
+            --ctr_band_bypass;
+            if (ctr_collect) ++ctr_menu_pairs;
+        }
+    }
+#endif
+    const bool gpu = menu_pair || lcd_queued || (gx_enabled &&
 #ifdef CTR_LAB
         !title_panel_visible() &&
 #endif
@@ -636,6 +710,7 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #endif
     if (cached_lower) bottom = cached_lower;
 #if defined(__3DS__) || defined(CTR_TEST_GRAPHICS)
+    panel_source_bands=cached_lower && cached_version ? cached_bands : NULL;
     bottom = graphics_lower(bottom);
 #endif
 #ifdef __3DS__
@@ -645,7 +720,7 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #ifdef __3DS__
     if (gpu) {
         u64 lower_start=CTR_START();
-        if (update_lower(b,bottom)) GSPGPU_FlushDataCache(b,320*240*sizeof(*b));
+        if (!menu_pair && update_lower(b,bottom)) GSPGPU_FlushDataCache(b,320*240*sizeof(*b));
         CTR_END(METRIC_LOWER,lower_start);
         u64 finish_start=CTR_START();
         gx_lcd_finish();
@@ -671,6 +746,15 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #endif
     u64 submitted=svcGetSystemTick();
     if (CTR_SPRINT_ACTIVE) cadence.last_shown=submitted;
+#if defined(__3DS__) && defined(__arm__)
+    if (CTR_SPRINT_ACTIVE && ctr_sprint_pending && !diag.battle) {
+        /* Wait for an actual field submission. A narrow display or a map
+         * without the time effects overlay uses a bounded fallback. */
+        int visible=left && bw_overlay_is_loaded(65);
+        if (ctr_sprint_displayed(bw_overlay_is_loaded(21),visible) && diag.measure)
+            ctr_event("field prefetch",visible,diag.frame);
+    }
+#endif
 #ifdef CTR_BENCHMARK
     benchmark_submit(submitted);
 #else

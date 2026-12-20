@@ -213,6 +213,9 @@ static void graphics_poll(CtrInput *in)
         difficulty.failed=false;
         difficulty.row=ctr_difficulty;
         difficulty.share=ctr_party_exp;
+        difficulty.more=false;
+        difficulty.option=QOL_SHARE;
+        difficulty.flags=qol_flags;
         difficulty.qol=false;
         graphics_event("difficulty menu",1);
     }

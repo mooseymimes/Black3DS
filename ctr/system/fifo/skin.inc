@@ -25,8 +25,16 @@ static struct {
 } ctr_uploaded[CTR_SKIN_DRAWS];
 static u32 ctr_uploaded_count;
 
+#ifdef CTR_JOINT
+static int ctr_skin_capture(void);
+#include "system/fifo/joint.inc"
+#endif
+
 static void ctr_skin_reset(void)
 {
+#ifdef CTR_JOINT
+    ctr_joint.n=ctr_joint.matrices=0;
+#endif
     ctr_skin.n=ctr_skin.matrices=ctr_skin.vertices=ctr_skin.polygons=0;
     ctr_skin.resident=0;
 }
@@ -54,7 +62,13 @@ unsigned ctr_prism_skin_faces(void)
     return n;
 }
 
-static void ctr_skin_invalidate(void) { ctr_uploaded_count=0; }
+static void ctr_skin_invalidate(void)
+{
+    ctr_uploaded_count=0;
+#ifdef CTR_JOINT
+    ctr_joint.uploaded=0;
+#endif
+}
 
 /* Any change to the capture mode, a software fallback or recycling the
  * decoded arena must leave fully populated GX vertices for CPU readers. */
@@ -189,7 +203,7 @@ static int ctr_skin_stage(PicaVertex *buffer,u16 *elements,unsigned *used,
 {
     const G3dGeom *g=&g_hw.geom;
     const u32 old=ctr_uploaded_count;
-    ctr_skin_invalidate();
+    ctr_uploaded_count=0;
     if (!ctr_skin.n) return 1;
     unsigned nv=0, ni=0, reused=0;
     int changed=0;

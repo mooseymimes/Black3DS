@@ -215,9 +215,10 @@ static void field_layers(unsigned y,unsigned bg,C3D_Tex *hud,C3D_Tex *rear,unsig
     if (rear) blend_plane(rear,alpha);
     if (hud) {
         overlay_blend();
-        if (battle && battle->priority) overlay_rect(combat.obj);
+        if (battle && combat.planes[2]) overlay_rect(combat.planes[2]);
+        if (battle && combat.obj && battle->priority) overlay_rect(combat.obj);
         overlay_rect(hud);
-        if (battle && !battle->priority) overlay_rect(combat.obj);
+        if (battle && combat.obj && !battle->priority) overlay_rect(combat.obj);
     }
 }
 

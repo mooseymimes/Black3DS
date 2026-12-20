@@ -28,7 +28,8 @@ void pica_projection(float focus, float gain, float lo, float hi, float pivot);
 int pica_surface_batch(const unsigned char *rgba, unsigned tw, unsigned th,
                        unsigned long long hash, unsigned wrap, unsigned attr,
                        unsigned first, unsigned count, int cropped, unsigned bump, unsigned style);
-/* Mono indexed meshes use (xyz/4096,1) and right_x=3*matrix_slot.
+/* Object-space meshes use (xyz/4096,1) and right_x=3*matrix_slot.
+ * A projected mesh also applies the current eye's perspective shift.
  * Attach a snapshot of the raw GX matrices to the last surface batch.
  * Mark the resident prefix after writing it, even for a skipped draw. */
 int pica_skin_available(void);

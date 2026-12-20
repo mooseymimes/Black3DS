@@ -1,3 +1,12 @@
+## Changes on main since v0.1.0-rc.6
+
+- SD performance logging is now opt-in. A normal launch preserves any previous `boot.log`, including when `fps30` is present. Use `timings` for a local log or the Homebrew Launcher netloader for Wi-Fi profiling. See the [launch options](README.md#install-and-play).
+- The Old 3DS and original 2DS default to a 30 FPS field target. Game logic still targets 60 updates per second. Smooth Battles can adjust the display rate during sustained slowdowns.
+- The PICA200 now draws more menu layers directly. Party and Summary reuse unchanged graphics and preload data for transitions. Field and battle rendering reuse more geometry.
+- The Difficulty menu adds Auto-Run, Instant Text, Quick EXP Messages and Smooth Battles under Quality of Life.
+
+Build locally with your own inputs. Existing installations with matching game data can replace just `/3ds/Black3DS/Black3DS.3dsx`. Keep your saves and settings in place.
+
 ## Black3DS Save Cards · v0.1.0-rc.6
 
 This source-only update fixes two ways that loading graphics could write to an invalid address. One affected small texture fragments at a video memory boundary. The other affected graphics loads when direct memory access (DMA) was disabled. Both now copy data to the correct video memory pages.

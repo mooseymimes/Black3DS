@@ -7,6 +7,17 @@ extern int ctr_bench_reference;
 #define CTR_PANEL_ACTIVE 1
 #endif
 
+/* The field menu uses BG pages 0..1, Save uses 0..2. Both pulse the
+ * highlight by changing palette entries. Track every eight-row band
+ * containing an index, including the second source of a blend. */
+enum { CTR_FIELD_MENU=0x03, CTR_SAVE_PANEL=0x07 };
+static u32 ctr_highlight_bands[256];
+
+static int ctr_highlight_panel(unsigned layout)
+{
+    return layout==CTR_FIELD_MENU || layout==CTR_SAVE_PANEL;
+}
+
 #include "system/summit.h"
 #include "system/lcdfast/spans.inc"
 #include "system/lcdfast/objects.inc"
@@ -38,7 +49,12 @@ static int ctr_sub_same(CtrSubImage *s, const G2dHwState *hw, u32 menu, int *reu
     unsigned palette=0;
     const u8 *pal=hw->pal+1024;
     if (memcmp(s->pal,pal,sizeof s->pal)) {
-        if (CTR_CADENCE_ACTIVE && *reuse_pixels && !memcmp(s->pal,pal,512)) {
+        if (CTR_CADENCE_ACTIVE && *reuse_pixels &&
+            (ctr_highlight_panel(menu) || !memcmp(s->pal,pal,512))) {
+            if (ctr_highlight_panel(menu)) {
+                for (unsigned i=0;i<256;++i)
+                    if (bw_rd16(s->pal+2*i)!=bw_rd16(pal+2*i)) *bands|=ctr_highlight_bands[i];
+            }
             for (unsigned p=0;p<16;++p)
                 if (memcmp(s->pal+512+32*p,pal+512+32*p,32)) palette|=1u<<p;
         } else *reuse_pixels=0;
@@ -52,7 +68,7 @@ static int ctr_sub_same(CtrSubImage *s, const G2dHwState *hw, u32 menu, int *reu
             ctr_ranges.valid=0;
             for (u32 i = 0; i < 8; ++i) {
                 if (menu && !(menu & (1u<<i))) continue;
-                const u8 *p = hw->bg_page[1][i];
+                const u8 *p = ctr_panel_bg_page(hw,menu,i);
                 if (!p) continue;
                 mapped |= 1u << i;
                 int changed = ctr_changes(s->pages[i], p, sizeof(s->pages[i]));

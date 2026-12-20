@@ -15,6 +15,7 @@ void ctr_bench_report(unsigned frame,unsigned count,unsigned p50,unsigned p95,
 extern unsigned ctr_gpu_captures;
 extern unsigned ctr_glide_hidden;
 extern unsigned ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved;
+extern unsigned ctr_menu_pairs;
 extern unsigned ctr_tex_checks,ctr_tex_current,ctr_bind_checks,ctr_bind_current;
 extern unsigned ctr_history_frames;
 extern unsigned ctr_retry_frames;
@@ -34,6 +35,8 @@ extern unsigned ctr_block_tests,ctr_block_hits;
 extern unsigned ctr_cell_tests,ctr_cell_hits;
 extern unsigned ctr_place_tests,ctr_place_hits,ctr_quad_early,ctr_quad_late,ctr_quad_done;
 extern unsigned ctr_vista_models,ctr_vista_hits,ctr_vista_shapes,ctr_vista_fallback;
+extern unsigned ctr_native_shapes,ctr_native_bytes;
+extern unsigned ctr_layers_drawn[5];
 extern unsigned ctr_extra_points, ctr_extra_hits, ctr_extra_scroll;
 extern unsigned ctr_late_queued, ctr_late_done, ctr_late_dropped;
 extern int ctr_late_skip;

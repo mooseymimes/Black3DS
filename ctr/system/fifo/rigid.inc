@@ -38,7 +38,7 @@ typedef struct {
     const CtrMesh *mesh;
     u32 first,slot,generation;
     fx32 shift[4];
-    int bound;
+    u8 owner,resident,bound;
 #ifdef CTR_ATLAS
     CtrScenery *block;
 #endif
@@ -49,11 +49,14 @@ static struct {
     CtrRigidSpan extra[CTR_RIGID_SPANS];
     CtrResident gpu[CTR_RIGID_SPANS];
     unsigned n,next,valid,draws,candidates,primary;
+    u32 seen,bound;
 } ctr_rigid;
+_Static_assert(CTR_RIGID_SPANS==32,"one bit per resident mesh");
 
 static void ctr_rigid_reset(void)
 {
     ctr_rigid.n=0;
+    ctr_rigid.seen=0;
     ctr_rigid.candidates=0;
     ctr_rigid.next=CTR_RIGID_BASE;
 }
@@ -78,18 +81,43 @@ static CtrScenery *ctr_atlas_block(const CtrMesh *m,u32 first)
 }
 #endif
 
+/* Repeated placements of the same lit mesh can draw from a single upload.
+ * Lighting and projection have the same generation. Texture dimensions,
+ * translation and stereo are checked again at each draw. A hash collision
+ * only costs a search. The actual key is the immutable decoded packet. */
+static int ctr_rigid_append(CtrRigidSpan *s)
+{
+    const CtrMesh *m=s->mesh;
+    const u32 key=1u<<(((u32)(uintptr_t)m*0x9e3779b9u)>>27);
+    if (ctr_rigid.seen&key) {
+        for (unsigned j=0;j<ctr_rigid.n;++j) {
+            const CtrRigidSpan *other=ctr_rigid.span+j;
+            if (other->mesh==m && other->generation==s->generation &&
+                !memcmp(other->uv.shape,s->uv.shape,sizeof s->uv.shape)) {
+                s->owner=other->owner;
+                ++ctr_rigid.n;
+                return 1;
+            }
+        }
+    }
+    if (m->count>PICA_CORNERS-ctr_rigid.next) return 0;
+    ctr_rigid.seen|=key;
+    s->owner=ctr_rigid.n++;
+    ctr_rigid.next+=m->count;
+    return 1;
+}
+
 static void ctr_rigid_record(const CtrMesh *m,u32 first,const fx32 *shift)
 {
-    if (ctr_rigid.n==CTR_RIGID_SPANS || ctr_rigid.next<CTR_RIGID_BASE ||
-        m->count>PICA_CORNERS-ctr_rigid.next) return;
-    CtrRigidSpan *s=&ctr_rigid.span[ctr_rigid.n++];
-    *s=(CtrRigidSpan){.mesh=m,.first=first,.slot=ctr_rigid.next,
+    if (ctr_rigid.n==CTR_RIGID_SPANS || ctr_rigid.next<CTR_RIGID_BASE) return;
+    CtrRigidSpan *s=&ctr_rigid.span[ctr_rigid.n];
+    *s=(CtrRigidSpan){.mesh=m,.first=first,
                       .generation=m->lighting->generation,.uv=ctr_rigid_uv(NULL)};
+    if (!ctr_rigid_append(s)) return;
     memcpy(s->shift,shift,sizeof s->shift);
 #ifdef CTR_ATLAS
     s->block=ctr_atlas_block(m,first);
 #endif
-    ctr_rigid.next+=m->count;
 }
 
 /* Large static lists keep their original slots and priority. Smaller
@@ -106,6 +134,66 @@ static void ctr_rigid_candidate(const CtrMesh *m,u32 first,const fx32 *shift,con
 #endif
 }
 
+/* Keep the physical PICA slot when visibility, order or the number of
+ * placements changes. Reserve hits first so an earlier new draw cannot
+ * evict geometry later in the stream. Only 32 small descriptors are
+ * searched, with a single probe for the usual unchanged order. */
+static int ctr_rigid_layout(void)
+{
+    u32 free_old=ctr_rigid.valid,claimed=0,missing=0;
+    for (unsigned i=0;i<ctr_rigid.n;++i) {
+        CtrRigidSpan *s=ctr_rigid.span+i;
+        if (s->owner!=i) continue;
+        unsigned k=i;
+        if (!(free_old&(1u<<k)) || ctr_rigid.gpu[k].mesh!=s->mesh) {
+            u32 choices=free_old;
+            while (choices) {
+                k=__builtin_ctz(choices);
+                if (ctr_rigid.gpu[k].mesh==s->mesh) break;
+                choices&=choices-1;
+            }
+            if (!choices) {
+                missing|=1u<<i;
+                continue;
+            }
+        }
+        s->resident=k;
+        claimed|=1u<<k;
+        free_old&=~(1u<<k);
+    }
+    unsigned next=CTR_RIGID_BASE;
+    for (;missing;missing&=missing-1) {
+        CtrRigidSpan *s=ctr_rigid.span+__builtin_ctz(missing);
+        /* First fit between retained ranges. Advance monotonically so
+         * adjacent additions need only a single pass over the old hits. */
+        for (u32 scan=claimed;scan;) {
+            const CtrResident *r=ctr_rigid.gpu+__builtin_ctz(scan);
+            const u32 end=r->slot+r->mesh->count;
+            if (next<end && next+s->mesh->count>r->slot) {
+                next=end;
+                scan=claimed;
+            } else scan&=scan-1;
+        }
+        if (s->mesh->count>PICA_CORNERS-next) return 0;
+        /* A hidden object survives if its range wasn't overwritten. */
+        for (u32 scan=free_old;scan;scan&=scan-1) {
+            const unsigned k=__builtin_ctz(scan);
+            const CtrResident *r=ctr_rigid.gpu+k;
+            if (next<r->slot+r->mesh->count && next+s->mesh->count>r->slot)
+                free_old&=~(1u<<k);
+        }
+        const u32 spare=~(claimed|free_old);
+        unsigned k=__builtin_ctz(spare ? spare : free_old);
+        free_old&=~(1u<<k);
+        claimed|=1u<<k;
+        s->resident=k;
+        ctr_rigid.gpu[k]=(CtrResident){.mesh=s->mesh,.slot=next};
+        next+=s->mesh->count;
+    }
+    ctr_rigid.valid=claimed|free_old;
+    return 1;
+}
+
 static int ctr_rigid_begin(unsigned polys)
 {
     /* Even if every polygon falls back, the dynamic stream must fit
@@ -117,25 +205,32 @@ static int ctr_rigid_begin(unsigned polys)
     if ((!ctr_rigid.n && !ctr_rigid.candidates) || !pica_rigid_available()) return 0;
     ctr_rigid.primary=ctr_rigid.n;
     for (unsigned j=0;j<ctr_rigid.candidates && ctr_rigid.n<CTR_RIGID_SPANS;++j) {
-        CtrRigidSpan *x=ctr_rigid.extra+j;
-        if (x->mesh->count>PICA_CORNERS-ctr_rigid.next) continue;
-        x->slot=ctr_rigid.next;
-        ctr_rigid.span[ctr_rigid.n++]=*x;
-        ctr_rigid.next+=x->mesh->count;
+        CtrRigidSpan *s=ctr_rigid.span+ctr_rigid.n;
+        *s=ctr_rigid.extra[j];
+        ctr_rigid_append(s);
     }
     ctr_rigid.candidates=0;
     if (!ctr_rigid.n) return 0;
-    ctr_rigid.draws=0;
+    ctr_rigid.draws=ctr_rigid.bound=0;
+    /* Fragmentation cannot prevent a draw. Repack only on exhaustion
+     * and before any PICA draw can reference the new layout. */
+    if (!ctr_rigid_layout()) {
+        unsigned next=CTR_RIGID_BASE;
+        ctr_rigid.valid=0;
+        for (unsigned i=0;i<ctr_rigid.n;++i) {
+            CtrRigidSpan *s=ctr_rigid.span+i;
+            if (s->owner!=i) continue;
+            s->resident=i;
+            ctr_rigid.gpu[i]=(CtrResident){.mesh=s->mesh,.slot=next};
+            ctr_rigid.valid|=1u<<i;
+            next+=s->mesh->count;
+        }
+    }
     for (unsigned i=0;i<ctr_rigid.n;++i) {
         CtrRigidSpan *s=ctr_rigid.span+i;
-        CtrResident *r=ctr_rigid.gpu+i;
+        s->resident=ctr_rigid.span[s->owner].resident;
+        s->slot=ctr_rigid.gpu[s->resident].slot;
         s->bound=0;
-        /* A new layout invalidates the entire following suffix, including
-         * hidden objects whose previous allocations may now overlap. */
-        if (i>=ctr_rigid.valid || s->mesh!=r->mesh || s->slot!=r->slot) {
-            *r=(CtrResident){.mesh=s->mesh,.slot=s->slot};
-            ctr_rigid.valid=i+1;
-        }
     }
     return 1;
 }
@@ -167,7 +262,8 @@ static int ctr_rigid_stage(const G3dGeom *g,u32 *at,PicaVertex *buffer,
         ++i;
     if (i==ctr_rigid.n) return 0;
     CtrRigidSpan *s=ctr_rigid.span+i;
-    CtrResident *r=ctr_rigid.gpu+i;
+    CtrResident *r=ctr_rigid.gpu+s->resident;
+    const u32 binding=1u<<s->resident;
     const CtrMesh *m=s->mesh;
     if (m->lighting->generation!=s->generation || !m->lighting->offsets) return 0;
     const int ds=s->uv.origin[0]-r->uv.origin[0];
@@ -176,11 +272,17 @@ static int ctr_rigid_stage(const G3dGeom *g,u32 *at,PicaVertex *buffer,
                   r->du==du && r->dv==dv && r->stereo==stereo &&
                   !memcmp(r->uv.shape,s->uv.shape,sizeof s->uv.shape) &&
                   ds>=-16384 && ds<=16384 && dt>=-16384 && dt<=16384;
+#ifdef CTR_ATLAS
+    /* Uploading a replacement (including a new stereo or fixed slot)
+     * reads the current GX positions. Only movable hits can skip them. */
+    if ((!hit || r->ready!=CTR_SLOT_MOVABLE) && s->block && s->block->deferred)
+        ctr_pan_restore(s->block,g->verts+s->first);
+#endif
     if (CTR_SUMMIT_ACTIVE && r->ready>=CTR_SLOT_PROBE) {
         if (hit && !ds && !dt && !memcmp(r->anchor,s->shift,sizeof r->anchor)) {
             hit=r->ready==CTR_SLOT_FIXED;
             if (!hit) {
-                if (s->bound) return 0;
+                if (ctr_rigid.bound&binding) return 0;
                 ctr_fixed_upload(buffer+s->slot,g->verts+s->first,m->count,du,dv,stereo);
                 pica_rigid_flush(s->slot,m->count);
                 r->ready=CTR_SLOT_FIXED;
@@ -192,7 +294,7 @@ static int ctr_rigid_stage(const G3dGeom *g,u32 *at,PicaVertex *buffer,
     }
     if (!hit) {
         /* Never overwrite vertices already referenced by a queued draw. */
-        if (s->bound) return 0;
+        if (ctr_rigid.bound&binding) return 0;
         r->ready=CTR_SLOT_EMPTY;
         memcpy(r->anchor,s->shift,sizeof r->anchor);
         r->du=du; r->dv=dv; r->stereo=stereo;
@@ -273,6 +375,10 @@ indices: ;
     }
 #ifdef CTR_ATLAS
     if (ctr_collect && eligible && b->draw==2) ctr_prism_idx_tests+=e-*end;
+    if (b && r->ready==CTR_SLOT_MOVABLE) {
+        b->movable=1;
+        if (ctr_collect && !s->bound && b->deferred) ctr_scenery_verts+=m->count;
+    }
 #endif
     *at=j; *end=e;
     if (ctr_collect && !s->bound) {
@@ -286,6 +392,7 @@ indices: ;
         }
     }
     s->bound=1;
+    ctr_rigid.bound|=binding;
     ++ctr_rigid.draws;
     return 1;
 }

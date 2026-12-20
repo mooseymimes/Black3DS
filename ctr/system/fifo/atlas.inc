@@ -37,6 +37,25 @@ static inline int ctr_pan_clip(const CtrPanBox *box,const fx32 *shift)
     return r < -x || l>x || t < -y || b>y ? -1 : 0;
 }
 
+/* A partially visible resident list can pan without rewriting all of GX.
+ * For unresolved edge faces evaluate the original clip test on demand.
+ * Relative deltas use GX wraparound, just like ctr_pan_restore. */
+static inline int ctr_pan_reject(const G3dGeom *g,const G3dPoly *p,const u32 delta[3])
+{
+    const u32 *idx=g->idx+p->first;
+    unsigned sides=15;
+    for (u32 i=0;i<p->count && sides;++i) {
+        const G3dVertex *v=g->verts+idx[i];
+        G3dVertex point;
+        point.x=(s32)(v->x+delta[0]);
+        point.y=(s32)(v->y+delta[1]);
+        point.w=(s32)(v->w+delta[2]);
+        point.ctr_perspective=v->ctr_perspective;
+        sides&=ctr_outside(&point);
+    }
+    return sides!=0;
+}
+
 /* Compile the topology of a static GX run directly into the live compact
  * stream. The original, stable index array is shared by captures and PICA.
  * Neither the material nor the caller's growable arrays are retained. */
@@ -69,6 +88,9 @@ static u32 ctr_atlas_compact(CtrScenery *s,G3dGeom *g,u32 kept,u32 d3,
          * ctr_scenery_start discards them on every layout or basis change. */
         CtrPanBox *boxes=ctr_pan_boxes+s->first/CTR_PAN_FACES;
         const fx32 *shift=s->shift;
+        const u32 delta[3]={(u32)shift[0]-s->stored[0],
+                            (u32)shift[1]-s->stored[1],
+                            (u32)shift[3]-s->stored[3]};
         int grouped=CTR_STRIDEPAN_ACTIVE && !s->interior && s->safe && s->polys>=16 &&
                     (u32)shift[0]+0x8000000u<0x10000000u &&
                     (u32)shift[1]+0x8000000u<0x10000000u &&
@@ -96,7 +118,7 @@ static u32 ctr_atlas_compact(CtrScenery *s,G3dGeom *g,u32 kept,u32 d3,
                     }
                     for (u32 k=0;k<CTR_PAN_FACES;++k,offset+=width) {
                         G3dPoly p={s->idx+offset,width,attr,s->texture,s->palette};
-                        if (!clip && ctr_reject_face(g,&p)) continue;
+                        if (!clip && (s->deferred ? ctr_pan_reject(g,&p,delta) : ctr_reject_face(g,&p))) continue;
                         visible[n]=(u16)((offset<<1)|(width-3));
                         out[n++]=p;
                     }
@@ -104,7 +126,7 @@ static u32 ctr_atlas_compact(CtrScenery *s,G3dGeom *g,u32 kept,u32 d3,
             }
             for (;j<count;++j,offset+=width) {
                 G3dPoly p={s->idx+offset,width,attr,s->texture,s->palette};
-                if (!s->interior && ctr_reject_face(g,&p)) continue;
+                if (!s->interior && (s->deferred ? ctr_pan_reject(g,&p,delta) : ctr_reject_face(g,&p))) continue;
                 visible[n]=(u16)((offset<<1)|(width-3));
                 out[n++]=p;
             }

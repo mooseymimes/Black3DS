@@ -5,6 +5,8 @@ static struct {
     PicaVertex *vertices;
     C3D_BufInfo buffers;
     PicaObj old[128];
+    u8 slot[128];
+    u16 colors[256],banks[128];
     unsigned count,split,planes;
     int valid,failed;
 } sprint;
@@ -81,27 +83,52 @@ static int sprint_source(const PicaObjBatch *q,u8 *old,unsigned off,unsigned n,i
     return dirty;
 }
 
+/* The source tile and palette can change without moving the quad. Compare
+ * the attributes that sprint_quad consumes and its destination slot. A
+ * priority change may move other quads even if their OAM is unchanged. */
+static void sprint_vertices(const PicaObjBatch *q)
+{
+    unsigned n=0,first=q->n,end=0;
+    /* Back to front, with lower OAM indices drawn last on ties. */
+    for (int p=1;p>=0;--p) {
+        for (unsigned i=q->n;i;) {
+            const PicaObj *o=&q->item[--i],*prev=sprint.old+i;
+            if (((o->c>>10)&1)!=p) continue;
+            if (!sprint.valid || i>=sprint.count || sprint.slot[i]!=n ||
+                ((o->a^prev->a)&255) || ((o->b^prev->b)&0x31ff) ||
+                o->tx!=prev->tx || o->ty!=prev->ty || o->w!=prev->w || o->h!=prev->h) {
+                if (!end) first=n;
+                end=n+1;
+                sprint_quad(sprint.vertices+n*6,o);
+                sprint.slot[i]=n;
+            }
+            ++n;
+        }
+        if (p) sprint.split=n*6;
+    }
+    if (end) GSPGPU_FlushDataCache(sprint.vertices+first*6,(end-first)*6*sizeof(PicaVertex));
+}
+
 static void sprint_upload(const PicaObjBatch *q,const u8 *pal)
 {
-    int rebuild=!sprint.valid || sprint.count!=q->n;
-    int vertices_changed=rebuild || memcmp(sprint.old,q->item,q->n*sizeof(PicaObj));
-    if (vertices_changed) {
-        unsigned n=0;
-        /* Back to front, with lower OAM indices drawn last on ties. */
-        for (int p=1;p>=0;--p) {
-            for (unsigned i=q->n;i;) {
-                const PicaObj *o=&q->item[--i];
-                if (((o->c>>10)&1)!=p) continue;
-                sprint_quad(sprint.vertices+n,o);
-                n+=6;
-            }
-            if (p) sprint.split=n;
+    int rebuild=!sprint.valid;
+    int changed=rebuild || sprint.count!=q->n || memcmp(sprint.old,q->item,q->n*sizeof(PicaObj));
+    if (changed) sprint_vertices(q);
+    /* Index zero is transparent in each 4-bit bank, but only once across
+     * the entire 8-bit palette. Cache the converted colors between draws. */
+    unsigned changed4=0,changed8=0;
+    if (rebuild || memcmp(combat.palette,pal,512)) {
+        for (unsigned j=1;j<256;++j) {
+            u16 color=pica_5551(pal[2*j]|pal[2*j+1]<<8);
+            if (sprint.colors[j]==color) continue;
+            sprint.colors[j]=color;
+            changed8|=1u<<(j>>4);
+            if (j&15) changed4|=1u<<(j>>4);
         }
-        GSPGPU_FlushDataCache(sprint.vertices,n*sizeof(PicaVertex));
+        memcpy(combat.palette,pal,512);
     }
-    rebuild|=memcmp(combat.palette,pal,512)!=0;
-    u16 colors[256],*dst=combat.sprites.tex.data;
-    unsigned first=256,end=0;
+    u16 *dst=combat.sprites.tex.data;
+    unsigned first=256*256,end=0;
     u8 *raw=combat.objects;
     for (unsigned i=0;i<q->n;++i) {
         const PicaObj *o=q->item+i,*prev=sprint.old+i;
@@ -109,37 +136,41 @@ static void sprint_upload(const PicaObjBatch *q,const u8 *pal)
         int moved=o->tx!=prev->tx || o->ty!=prev->ty || o->w!=prev->w || o->h!=prev->h;
         /* A size or format change shifts the raw snapshot of following
          * sprites even when they still fit in their previous atlas row. */
-        if (moved || ((o->a^prev->a)&0x2000)) rebuild=1;
-        int dirty=rebuild || ((o->c^prev->c)&0xf000);
+        if (i>=sprint.count || moved || ((o->a^prev->a)&0x2000)) rebuild=1;
+        int dirty=rebuild || (deep ? (changed8&sprint.banks[i]) :
+                   ((o->c^prev->c)&0xf000) || (changed4&(1u<<(o->c>>12))));
         u8 *src=raw;
         raw+=bytes;
         if (!sprint_source(q,src,(o->c&1023)*64,bytes,dirty)) continue;
-        if (!end) {
-            colors[0]=0;
-            for (unsigned j=1;j<256;++j)
-                colors[j]=pica_5551(pal[2*j]|pal[2*j+1]<<8);
-        }
-        if (first>o->ty) first=o->ty;
-        if (end<o->ty+o->h) end=o->ty+o->h;
+        /* Flush the range of Morton tiles touched, including any gap
+         * between them, with one cache operation per batch. */
+        unsigned start=tile_offset(o->tx,o->ty);
+        unsigned stop=start+(o->h-8)*256+o->w*8;
+        if (first>start) first=start;
+        if (end<stop) end=stop;
         u16 row[16];
+        unsigned banks=0;
         if (!deep) {
-            memcpy(row,colors+16*(o->c>>12),sizeof row);
+            memcpy(row,sprint.colors+16*(o->c>>12),sizeof row);
             row[0]=0;
         }
         for (unsigned y=0;y<o->h;y+=8) for (unsigned x=0;x<o->w;x+=8) {
             u16 *tile=dst+tile_offset(o->tx+x,o->ty+y);
             if (deep) {
-                for (unsigned k=0;k<64;++k) tile[tile_offset(k&7,k>>3)]=colors[src[k]];
+                for (unsigned k=0;k<64;++k) {
+                    banks|=1u<<(src[k]>>4);
+                    tile[tile_offset(k&7,k>>3)]=sprint.colors[src[k]];
+                }
                 src+=64;
             } else {
                 tile_decode(tile,src,row,0);
                 src+=32;
             }
         }
+        if (deep) sprint.banks[i]=banks;
     }
-    if (end) GSPGPU_FlushDataCache(dst+first*256,(end-first)*256*sizeof(*dst));
-    if (rebuild) memcpy(combat.palette,pal,512);
-    if (vertices_changed) memcpy(sprint.old,q->item,q->n*sizeof(PicaObj));
+    if (end) GSPGPU_FlushDataCache(dst+first,(end-first)*sizeof(*dst));
+    if (changed) memcpy(sprint.old,q->item,q->n*sizeof(PicaObj));
     sprint.count=q->n;
     sprint.valid=1;
 }

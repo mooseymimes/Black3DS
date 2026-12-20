@@ -12,6 +12,8 @@ def once(src, old, new):
 
 
 def generated(src, name):
+    if name == 'nns_g3d_ge.c' and 'system/mapfast/dispatch.inc' not in src:
+        src += '\n#include "system/mapfast/dispatch.inc"\n'
     if HEADER in src:
         return src
     if name == 'nns_g3d_ge.c':

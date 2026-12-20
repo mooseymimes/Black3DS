@@ -2,15 +2,24 @@
  * containing every addressable map and character. The menu uses pages
  * 0-1. Battle text uses 0-1 and 4-7. Battle BG3 replaces BG0/1 with an
  * affine map in 1 and 8bpp characters in 2-5, alongside BG2 in 1,6,7. */
-enum { CTR_FIELD_MENU=0x03, CTR_BATTLE_INTRO=0x3f, CTR_BATTLE_TEXT=0xf3, CTR_BATTLE_AFFINE=0xfe };
+enum { CTR_BATTLE_INTRO=0x3f, CTR_BATTLE_TEXT=0xf3, CTR_BATTLE_AFFINE=0xfe };
 static unsigned ctr_menu_layout(const u8 *regs)
 {
-    if (bw_rd16(regs+REG_BLDCNT)) return 0;
     const u32 dc=bw_rd32(regs);
+    const unsigned blend=bw_rd16(regs+REG_BLDCNT);
+    /* Save's BG2 alpha setting names only BG3 as the second target.
+     * BG3 is disabled, so this state and BLDCNT=0 produce the same
+     * opaque layers, including semi-transparent objects. */
+    if (CTR_PANEL_ACTIVE && dc==0x00011710u && (blend==0 || blend==0x0844) &&
+        bw_rd32(regs+8)==0x06050702u && bw_rd32(regs+12)==0x0a030504u)
+        return CTR_SAVE_PANEL;
+    if (dc==0x00011f10u && bw_rd32(regs+8)==0x8e030b00u &&
+        bw_rd32(regs+12)==0x0a038c01u &&
+        (!blend || (CTR_PANEL_ACTIVE && bw_rd32(regs+REG_BLDCNT)==0x0a100844u)))
+        return CTR_FIELD_MENU;
+    if (blend) return 0;
     if (CTR_SUMMIT_ACTIVE && dc==0x00011f10u && bw_rd32(regs+8)==0x1f111e08u &&
         bw_rd32(regs+12)==0x1903da02u) return CTR_BATTLE_INTRO;
-    if (dc==0x00011f10u && bw_rd32(regs+8)==0x8e030b00u &&
-        bw_rd32(regs+12)==0x0a038c01u) return CTR_FIELD_MENU;
     if (bw_rd32(regs+8)==0xc411c011u && bw_rd32(regs+12)==0x8c094818u) {
         if (dc==0x00011713u) return CTR_BATTLE_TEXT;
         if (dc==0x00011c13u) return CTR_BATTLE_AFFINE;
@@ -43,16 +52,23 @@ static void ctr_battle_affine(const CtrSubImage *s,u16 *bg)
     }
 }
 
+static int ctr_field_alpha(const CtrSubImage *s,unsigned layout)
+{
+    return layout==CTR_FIELD_MENU && bw_rd16(s->regs+REG_BLDCNT)==0x0844;
+}
+
 static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout)
 {
     /* Back to front, with the lower-numbered layer winning ties. Only
      * the two 512x512 battle maps cross both screen-block boundaries. */
-    static const unsigned field[]={3,1,2,0}, intro[]={3,2,1,0}, battle[]={1,0,2};
+    static const unsigned field[]={3,1,2,0}, intro[]={3,2,1,0}, battle[]={1,0,2}, save[]={0,1,2};
     const unsigned *order=layout==CTR_FIELD_MENU ? field :
+                          layout==CTR_SAVE_PANEL ? save :
                           layout==CTR_BATTLE_INTRO ? intro : battle;
-    unsigned layers=order==battle ? 3 : 4;
+    unsigned layers=order==battle || order==save ? 3 : 4;
+    const int alpha=ctr_field_alpha(s,layout);
     if (layout==CTR_BATTLE_AFFINE) ctr_battle_affine(s,bg);
-    else for (unsigned i=0;i<SCREEN_PX;++i) bg[i]=4<<8;
+    else for (unsigned i=0;i<SCREEN_PX;++i) bg[i]=alpha ? 4<<12 : 4<<8;
     for (unsigned k=layout==CTR_BATTLE_AFFINE ? 2 : 0;k<layers;++k) {
         unsigned n=order[k], cnt=bw_rd16(s->regs+8+2*n);
         unsigned dx=bw_rd16(s->regs+16+4*n), dy=bw_rd16(s->regs+18+4*n);
@@ -72,9 +88,26 @@ static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout)
                 unsigned base=((cnt&3)<<8)|((entry>>8)&240);
                 for (unsigned col=u&7;col<8 && x<256;++col,++x) {
                     unsigned index=(texels>>(4*(col^flip)))&15;
-                    if (index) bg[256*y+x]=base+index;
+                    if (!index) continue;
+                    unsigned pixel=base+index;
+                    if (alpha) {
+                        /* Mark BG3 separately from BG1 at the same
+                         * priority. Only BG2 directly over BG3 blends. */
+                        unsigned under=bg[256*y+x];
+                        unsigned tag=n==3 ? 5 : cnt&3;
+                        pixel=(pixel&255) | (n==2 && under>>12==5 ?
+                              (under&255)<<8 : tag<<12);
+                    }
+                    bg[256*y+x]=pixel;
                 }
             }
+        }
+    }
+    if (ctr_highlight_panel(layout) && CTR_CADENCE_ACTIVE) {
+        memset(ctr_highlight_bands,0,sizeof ctr_highlight_bands);
+        for (unsigned i=0;i<SCREEN_PX;++i) {
+            ctr_highlight_bands[bg[i]&255]|=1u<<(i>>11);
+            if (alpha && (bg[i]&0xf00)) ctr_highlight_bands[bg[i]>>8]|=1u<<(i>>11);
         }
     }
 }
@@ -101,11 +134,13 @@ static int ctr_menu_render(CtrSubImage *s,const G2dHwState *hw,unsigned layout,i
             if (avatar_palette_is_player(pal)) return 0;
         }
     }
-    if (CTR_PANEL_ACTIVE && ctr_panel_render(s,bg,bands)) {
+    int alpha=ctr_field_alpha(s,layout);
+    if (CTR_PANEL_ACTIVE && ctr_panel_render(s,bg,bands,alpha)) {
         *direct=1;
         s->flags=0;
         return 1;
     }
+    if (alpha) return 0;
     Engine *e=calloc(1,sizeof(*e));
     if (!e) return 0;
     e->hw=hw;

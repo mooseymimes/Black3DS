@@ -67,7 +67,7 @@ typedef struct {
     int depth;
 } SkinDraw;
 static struct {
-    int flag, pose, depth, ready;
+    int flag, wide, pose, depth, ready;
     unsigned draws, matrices, vertices, indices;
     SkinDraw draw[SKIN_DRAWS];
     C3D_FVec rows[3*SKIN_MATRICES];
@@ -102,7 +102,7 @@ int pica_skin_available(void)
 int pica_rigid_available(void)
 {
     return gpu_status>0 && vertices && indices && !scene.packed && scene.project &&
-           !skin.draws && !skin.vertices && !skin.indices &&
+           !skin.vertices && !skin.indices &&
            rigid.uniform>=0 && rigid.uniform<C3D_FVUNIF_COUNT && pica_mesh_enabled();
 }
 
@@ -174,10 +174,12 @@ static int pica_init(void)
     limits_uniform = shaderInstanceGetUniformLocation(shader.vertexShader,"limits");
     if (eye_uniform<0 || limits_uniform<0) return 0;
     skin.flag=shaderInstanceGetUniformLocation(shader.vertexShader,"resident");
+    skin.wide=shaderInstanceGetUniformLocation(shader.vertexShader,"widePose");
     skin.pose=shaderInstanceGetUniformLocation(shader.vertexShader,"pose");
     skin.depth=shaderInstanceGetUniformLocation(shader.vertexShader,"fixedDepth");
-    if (skin.flag>=0x68 && skin.flag<0x78) {
+    if (skin.flag>=0x68 && skin.flag<0x78 && skin.wide>=0x68 && skin.wide<0x78) {
         C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.flag,false);
+        C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,false);
         skin.ready=skin.pose>=0 && skin.pose+3*SKIN_SLOTS<=C3D_FVUNIF_COUNT &&
                    skin.depth>=0 && skin.depth<C3D_FVUNIF_COUNT;
     }
@@ -420,7 +422,9 @@ int pica_surface_batch(const unsigned char *rgba, unsigned tw, unsigned th, unsi
 
 int pica_skin_batch(const int *clips, unsigned count, int depth)
 {
-    if (!skin_indexed() || !scene.n || !scene.batch[scene.n-1].count ||
+    const int wide=scene.project && scene.width==320 && indices &&
+                   !scene.packed && pica_skin_available();
+    if ((!wide && !skin_indexed()) || !scene.n || !scene.batch[scene.n-1].count ||
         !clips || !count || count>SKIN_SLOTS || skin.draws>=SKIN_DRAWS ||
         skin.matrices+count>SKIN_MATRICES ||
         (skin.draws && skin.draw[skin.draws-1].batch==scene.n-1)) return 0;
@@ -477,6 +481,7 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
     C3D_Tex *last=NULL,*normal=NULL;
     unsigned key=0, next_skin=0;
     int resident=0;
+    if (skin.draws && scene.project) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,true);
     static const C3D_FVec zero_offset;
     const C3D_FVec *offset=&zero_offset;
     const C3D_FVec *scroll=&zero_offset;
@@ -504,8 +509,14 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
                 const SkinDraw *d=&skin.draw[next_skin];
                 if (!next_skin || d->depth!=skin.draw[next_skin-1].depth)
                     C3D_FVUnifSet(GPU_VERTEX_SHADER,skin.depth,d->depth,0,0,0);
-                memcpy(C3D_FVUnifWritePtr(GPU_VERTEX_SHADER,skin.pose,3*d->count),
-                       skin.rows+3*d->first,3*d->count*sizeof(C3D_FVec));
+                /* Adjacent materials often share an entire skeleton. The
+                 * reserved pose registers survive ordinary draws in between. */
+                const C3D_FVec *rows=skin.rows+3*d->first;
+                const unsigned bytes=3*d->count*sizeof(*rows);
+                if (!next_skin || skin.draw[next_skin-1].count<d->count ||
+                    memcmp(rows,skin.rows+3*skin.draw[next_skin-1].first,bytes))
+                    memcpy(C3D_FVUnifWritePtr(GPU_VERTEX_SHADER,skin.pose,3*d->count),
+                           rows,bytes);
                 ++next_skin;
             }
         }
@@ -619,6 +630,7 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
     }
     /* The compositor quads use this same shader and the ordinary layout. */
     if (resident) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.flag,false);
+    if (skin.draws && scene.project) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,false);
     if (offset!=&zero_offset)
         C3D_FVUnifSet(GPU_VERTEX_SHADER,rigid.uniform,0,0,0,0);
     if (scroll!=&zero_offset)

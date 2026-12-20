@@ -36,7 +36,7 @@ static int prism_title(CtrSubImage *s,u16 *bg)
             bg[SCREEN_W*y+x]=a[x] ? 512+a[x] : b[x] ? 768+b[x] : 1024;
     }
     if (dc&0x1000) {
-        if (!ctr_panel_render(s,bg,~0u)) return 0;
+        if (!ctr_panel_render(s,bg,~0u,0)) return 0;
     } else {
         u32 colors[256];
         for (unsigned i=0;i<256;++i)

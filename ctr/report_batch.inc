@@ -1,6 +1,8 @@
 /* Only the fixed timing report is buffered. Calls outside this scope
  * (including boot errors and overlay failures) still go out immediately.
  * Keep stderr itself unbuffered to preserve crash information. */
+static int ctr_sd_log;
+
 static struct {
     char text[4096];
     size_t used;
@@ -14,9 +16,9 @@ static void ctr_report_flush(void)
     if (!ctr_report.used) return;
     ctr_report.text[ctr_report.used]=0;
 #ifdef CTR_REPORT_WRITER
-    report_write(ctr_report.text,ctr_report.used);
+    if (ctr_sd_log) report_write(ctr_report.text,ctr_report.used);
 #else
-    fwrite(ctr_report.text,1,ctr_report.used,stderr);
+    if (ctr_sd_log) fwrite(ctr_report.text,1,ctr_report.used,stderr);
 #endif
     stream_line(ctr_report.text);
     ctr_report.used=0;
@@ -55,6 +57,6 @@ static void ctr_report_line(const char *line)
 #ifdef CTR_REPORT_WRITER
     report_drain();
 #endif
-    fputs(line,stderr);
+    if (ctr_sd_log) fputs(line,stderr);
     stream_line(line);
 }

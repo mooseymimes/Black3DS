@@ -130,11 +130,9 @@ static int ctr_vista_draw(NNSG3dRenderObj *obj)
     const NNSG3dResMdl *m=obj->resMdl;
     const NNSG3dResMat *materials=(const void *)((const u8 *)m+m->ofsMat);
     const NNSG3dResShp *shapes=(const void *)((const u8 *)m+m->ofsShp);
-    struct {
-        const NNSG3dResMatData *mat;
-        const NNSG3dResShpData *shp;
-        u32 attr;
-    } draw[CTR_VISTA_MAX];
+    /* Only the validated prefix is read. Avoid clearing all 32 slots for
+     * each single-shape placement with -ftrivial-auto-var-init=zero. */
+    CtrMapShape draw[CTR_VISTA_MAX] __attribute__((uninitialized));
     /* Validate the entire model before writing a single FIFO command.
      * In particular an invisible material may have no corresponding shape. */
     for (unsigned i=0;i<p->count;i++) {
@@ -145,9 +143,14 @@ static int ctr_vista_draw(NNSG3dRenderObj *obj)
         if (!(attr&0x1f0000u)) return 0;
         const NNSG3dResShpData *shp=NNSi_G3dGetShpDataByIdx(shapes,p->pair[i].shape);
         if (!shp || shp->itemTag) return 0;
-        draw[i].mat=mat;
-        draw[i].shp=shp;
-        draw[i].attr=(mat->flag&0x20) ? attr&~0x1f0000u : attr;
+        u32 mask0=gMatColorMaskTable[(mat->flag>>6)&7];
+        u32 mask1=gMatColorMaskTable[(mat->flag>>9)&7];
+        draw[i]=(CtrMapShape){{
+            (NNS_G3dGlb.prmMatColor0 & ~mask0) | (mat->diffAmb & mask0),
+            (NNS_G3dGlb.prmMatColor1 & ~mask1) | (mat->specEmi & mask1),
+            (mat->flag&0x20) ? attr&~0x1f0000u : attr,0x2b2a,
+            mat->texImageParam,mat->texPlttBase
+        },(const u8 *)shp+shp->ofsDisplayList,shp->sizeDisplayList};
     }
 
     if (ctr_collect) {
@@ -161,18 +164,16 @@ static int ctr_vista_draw(NNSG3dRenderObj *obj)
     }
     ctr_vista_scale(m->info.posScale);
     for (unsigned i=0;i<p->count;i++) {
-        const NNSG3dResMatData *mat=draw[i].mat;
-        const NNSG3dResShpData *shp=draw[i].shp;
-        u32 mask0=gMatColorMaskTable[(mat->flag>>6)&7];
-        u32 mask1=gMatColorMaskTable[(mat->flag>>9)&7];
-        u32 args[]={
-            (NNS_G3dGlb.prmMatColor0 & ~mask0) | (mat->diffAmb & mask0),
-            (NNS_G3dGlb.prmMatColor1 & ~mask1) | (mat->specEmi & mask1),
-            draw[i].attr,0x2b2a,mat->texImageParam,mat->texPlttBase
-        };
-        NNS_G3dGeBufferOP_N(0x293130,args,6);
-        NNS_G3dGeSendDL((const u32 *)((const u8 *)shp+shp->ofsDisplayList),
-                        shp->sizeDisplayList);
+#ifdef CTR_NATIVE_MAP
+        /* The first unhandled shape must still pass through the SDK.
+         * A later opaque run may resume after a cold or blended shape. */
+        if (CTR_NATIVE_MAP_ACTIVE && draw[i].bytes>=256) {
+            i+=ctr_map_try_run(draw+i,p->count-i);
+            if (i==p->count) break;
+        }
+#endif
+        NNS_G3dGeBufferOP_N(0x293130,draw[i].args,6);
+        NNS_G3dGeSendDL(draw[i].list,draw[i].bytes);
     }
     ctr_vista_scale(m->info.invPosScale);
     return 1;

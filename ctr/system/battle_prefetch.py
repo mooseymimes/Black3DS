@@ -41,6 +41,17 @@ static size_t ctr_timed_read(void *buf,size_t size,size_t count,FILE *f)
         ('overlay.c', 'static void overlay_log(const char *what, u32 id)', None)):
         src = root / 'sdk' / unit
         body = src.read_text()
+        if unit == 'overlay.c' and 'ctr_field_leave(' not in body:
+            unload = '        g_loaded[d->id] = 0;'
+            if body.count(unload) != 1:
+                raise RuntimeError('Unexpected overlay unload')
+            body = body.replace(unload, unload + '''
+        if (d->id == 21) {
+            extern void ctr_field_leave(void);
+            ctr_field_leave();
+        }''')
+            if '/* Black3DS load timing */' in body:
+                src.write_text(body)
         if '/* Black3DS load timing */' in body:
             continue
         if body.count(anchor) != 1:
@@ -97,21 +108,28 @@ static size_t ctr_timed_read(void *buf,size_t size,size_t count,FILE *f)
                 }
             }''')
         path.write_text(code)
-    if 'int ctr_copy_overlay(' not in code:
-        anchor = 'static void load_file(u32 id)'
+    anchor = 'static void load_file(u32 id)'
+    if 'int ctr_copy_overlay(' in code:
+        first = code.index('/* Called before the overlay\'s BSS')
+        code = code[:first] + code[code.index(anchor, first):]
+    else:
         if code.count(anchor)!=1:
             raise RuntimeError('Unexpected overlay loader')
         code = code.replace('                ctr_release_idle_archives();',
                             '                ctr_prepare_retry(error);')
         code = code.replace('                extern void ctr_release_idle_archives(void);\n', '')
-        code = code.replace(anchor,Path(__file__).with_name('overlay_copy.inc').read_text()+'\n'+anchor)
-        path.write_text(code)
+    code = code.replace(anchor,Path(__file__).with_name('overlay_copy.inc').read_text()+'\n'+anchor)
     def replace(old, new):
         nonlocal code
         if code.count(old) != 1:
             raise RuntimeError(f'Unexpected overlay loader in {path}: {old}')
         code = code.replace(old, new)
 
+    if 'ctr_menu_image_take(id,NULL);' not in code:
+        replace('        ctr_drop_overlay(&g_files[id]);',
+                '        ctr_menu_image_take(id,NULL);\n        ctr_drop_overlay(&g_files[id]);')
+        replace('    ctr_drop_overlay(f);\n    if (bytes == NULL',
+                '    ctr_menu_image_take(id,NULL);\n    ctr_drop_overlay(f);\n    if (bytes == NULL')
     anchor = 'static void provider_load(const BwOverlayDesc *d)'
     comment = '/* Cache just the source bytes in the existing OvlFile table.'
     if 'static void ctr_warm_battle(' in code:

@@ -3,6 +3,7 @@
  * The curve, rounding, award loop and egg/faint checks use the local game. */
 #include <assert.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -30,8 +31,9 @@ typedef struct { u32 exp; u8 hasBonusFlag, effort[6], reserved; } ExpShareRecord
 struct Entry_p11 { u32 value; u8 flag, a, b, c, d, e, f, reserved; };
 _Static_assert(sizeof(ExpShareRecord)==12 && sizeof(struct Entry_p11)==12,"award size");
 
-static unsigned ctr_party_exp, lab, power=1, yield=100;
+static unsigned ctr_party_exp, lab, fast, power=1, yield=100;
 static int lab_ai_active(void) { return lab; }
+static int ctr_qol_fast_exp(void) { return fast; }
 static void MI_CpuFill8(void *p, int v, unsigned n) { memset(p,v,n); }
 static int FX_Sqrt(int x) { return (int)sqrt((double)x*4096); }
 static u32 BTL_POKEPARAM_GetValue(BtlPokeParam *m, int key)
@@ -80,15 +82,48 @@ static u32 POKE_TOOL_GetPersonalParam(int species, u16 form, int key)
     assert(species==1 && form==0 && key==9);
     return yield;
 }
+static u32 messages[6][3], gains[6], ev_mask;
+static unsigned nmsg;
 static void BTL_SERVER_CMD_PushVariable(unsigned queue, unsigned code, unsigned msg,
                                         int id, u32 exp, unsigned end)
 {
-    assert(!queue && code==0x5a && (msg==0x2a || msg==0x2b) && id<6 && exp && end);
+    assert(!queue && code==0x5a && nmsg<6 && exp && end==0xffff0000);
+    messages[nmsg][0]=msg;
+    messages[nmsg][1]=id;
+    messages[nmsg++][2]=exp;
 }
 static void BTL_SERVER_CMD_Push(unsigned queue, unsigned code, ...)
 {
     assert(!queue && (code==0x3e || code==0x45));
+    va_list args;
+    va_start(args,code);
+    int id=va_arg(args,int);
+    assert(id>=0 && id<6);
+    if (code==0x3e) {
+        assert(!(ev_mask & (1u<<id)));
+        ev_mask|=1u<<id;
+    } else {
+        assert(!gains[id] && (ev_mask & (1u<<id)));
+        gains[id]=va_arg(args,u32);
+    }
+    va_end(args);
 }
+struct BtlvCore { u16 *msgBuffer; unsigned native, summary; };
+typedef struct { struct BtlvCore *view; } BtlClient;
+static int BTL_CLIENT_IsMainStepActive(BtlClient *client) { (void)client; return 0; }
+static int BTLV_CORE_WaitMessage(struct BtlvCore *view) { (void)view; return 1; }
+static void BTLV_CORE_PrintSideMessage(struct BtlvCore *view, u32 msg, u32 *args)
+{
+    assert((msg==0x2a || msg==0x2b) && args[0]<6 && args[1]);
+    ++view->native;
+}
+static void STRBUF_SetString(u16 *dst, const u16 *src)
+{
+    for (unsigned i=0; i<64; ++i)
+        if ((dst[i]=src[i])==0xffff) return;
+    assert(0);
+}
+static void BTLV_CORE_PrintMessageBuffer(struct BtlvCore *view) { ++view->summary; }
 #define BTL_SLOT_GetPokeParam BTL_SLOT_GetPoke
 #define BTL_SLOT_GetCount(p) ((p)->n)
 #define BTL_POKEPARAM_GetPokeId(m) ((m)->id)
@@ -129,6 +164,9 @@ static void setup(unsigned count)
     yield=100;
     ctr_party_exp=1;
     lab=0;
+    fast=0;
+    nmsg=ev_mask=0;
+    memset(gains,0,sizeof gains);
 }
 
 static void fought(int position)
@@ -241,10 +279,77 @@ static void bonuses_and_limits(void)
     assert(!awards[0].exp && !awards[1].exp);
 }
 
+static void announcements(void)
+{
+    /* Run the same awards through wild, trainer, excluded and bonus cases.
+     * The stub preference stays on even in modes where it must be ignored. */
+    for (unsigned mode=0; mode<7; ++mode) {
+        for (unsigned count=0; count<=6; ++count) {
+            setup(6);
+            fast=mode!=0;
+            status.competitor=mode==2 ? 1 : mode==3 ? 2 : 0;
+            lab=mode==4;
+            if (mode==5) ctr_party_exp=0;
+            struct Entry_p11 entries[6]={0};
+            unsigned total=0, ordinary=0, shared=0, mask=0;
+            for (unsigned i=0; i<count; ++i) {
+                entries[i].value=101+i;
+                entries[i].flag=mode==6 && (i==0 || i==3);
+                if (!entries[i].flag) {
+                    ++ordinary;
+                    shared+=entries[i].value;
+                }
+                total+=entries[i].value;
+                mask|=1u<<party.members[i].id;
+            }
+            if (count<6) {
+                party.members[count].level=100;
+                entries[count].value=123;
+            }
+            assert(BTL_SERVER_FLOW_ApplyPartyExp(&flow,&party,entries)==!!count);
+            assert(ev_mask==mask && status.total==total && flow.levelUpResult==count);
+            for (unsigned i=0; i<6; ++i) {
+                BtlPokeParam *m=party.members+i;
+                assert(m->gained==(i<count ? entries[i].value : 0) && gains[m->id]==m->gained);
+            }
+
+            unsigned group=ordinary>=2 && (mode==1 || mode==2 || mode==6);
+            assert(nmsg==(group ? count-ordinary+1 : count));
+            u16 buffer[64]={0};
+            struct BtlvCore view={.msgBuffer=buffer};
+            BtlClient client={&view};
+            unsigned j=0;
+            for (unsigned i=0; i<count; ++i) {
+                if (group && !entries[i].flag) {
+                    if (view.summary) continue;
+                    assert(messages[j][1]==ordinary && messages[j][2]==shared);
+                } else {
+                    assert(messages[j][0]==(entries[i].flag ? 0x2b : 0x2a));
+                    assert(messages[j][1]==party.members[i].id && messages[j][2]==entries[i].value);
+                }
+                int state=0;
+                assert(!BTL_CLIENT_StepShowSideMessage(&client,&state,messages[j]));
+                assert(state==1 && BTL_CLIENT_StepShowSideMessage(&client,&state,messages[j]));
+                ++j;
+            }
+            assert(j==nmsg && view.summary==group && view.native==nmsg-group);
+            if (group) {
+                char expected[64];
+                snprintf(expected,sizeof expected,"%u Pok\xe9mon gained\n%u EXP in total!",ordinary,shared);
+                unsigned i=0;
+                for (; expected[i]; ++i)
+                    assert(buffer[i]==(expected[i]=='\n' ? 0xfffe : (u8)expected[i]));
+                assert(buffer[i]==0xffff);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     original_parity();
     full_and_half();
     bonuses_and_limits();
-    puts("Party EXP passed 504 vanilla comparisons, switched IDs, training bonuses, EV dispatch and caps.");
+    announcements();
+    puts("Party EXP passed 504 vanilla comparisons, switched IDs, bonuses, EV dispatch, caps and 49 announcement cases.");
 }

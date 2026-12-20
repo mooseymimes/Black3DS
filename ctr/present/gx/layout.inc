@@ -39,6 +39,12 @@ static void lcd_quad(PicaVertex *v, float left, float top, float right, float bo
     v[5] = (PicaVertex){x1,y1,-.5f,1,u1,v1,x1,255,255,255,31};
 }
 
+/* The same upper image occupies half of the double-height texture. */
+static void lcd_half_height(PicaVertex *v,unsigned count)
+{
+    for (unsigned i=0;i<count;++i) v[i].v=.5f+.5f*v[i].v;
+}
+
 static unsigned lcd_packed_quads(PicaVertex *v, unsigned width)
 {
     lcd_quad(v,0,0,256.f/width,1,0,0,256,192,256,256);

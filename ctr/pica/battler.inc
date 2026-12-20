@@ -10,7 +10,7 @@
  * row instead of the pale horizon. Use local T and clamp vertically.
  * Sky and cloud strips keep their real horizontal scrolling/repeat.
  * Only change a complete, recognized single-period material run. */
-static int ctr_horizon_band(const G3dGeom *g, unsigned first)
+static int ctr_horizon_band(const G3dGeom *g, unsigned first, unsigned *floor_end)
 {
     const G3dPoly *p=&g->polys[first];
     unsigned kind=p->teximage>>16;
@@ -22,7 +22,8 @@ static int ctr_horizon_band(const G3dGeom *g, unsigned first)
         !bw_overlay_is_loaded(93) || !bw_overlay_is_loaded(94)) return 0;
     int low=floor ? 64*16 : 0;
     int edge=0;
-    for (unsigned i=first;i<g->n_polys;++i) {
+    unsigned i=first;
+    for (;i<g->n_polys;++i) {
         const G3dPoly *q=&g->polys[i];
         if (q->teximage!=p->teximage || q->attr!=p->attr || q->pltt_base!=p->pltt_base) break;
         for (unsigned j=0;j<q->count;++j) {
@@ -31,7 +32,13 @@ static int ctr_horizon_band(const G3dGeom *g, unsigned first)
             if (v->t==low) edge=1;
         }
     }
-    return floor ? (edge ? 2 : 0) : 1;
+    if (!floor) return 1;
+    if (!edge) return 0;
+    /* A resident draw may split the validated run at a mesh boundary.
+     * The later pieces still sample the same period even if they do not
+     * contain the corner that touched the horizon. */
+    *floor_end=i;
+    return 2;
 }
 
 typedef struct CtrBattler {

@@ -74,7 +74,8 @@ static u8 *gfxGetFramebuffer(unsigned screen,unsigned side,u16 *width,u16 *heigh
 static Result GSPGPU_InvalidateDataCache(const void *data,u32 size)
 {
     assert(has_right);
-    assert(data==top[front[0]] && size==TOP*4);
+    if (data==top[front[0]]) assert(size==TOP*4 && invalidated==0);
+    else assert(data==bottom[front[1]] && size==BOTTOM*4 && invalidated==1);
     ++invalidated;
     ++actions;
     return fail==INVALIDATE ? -1 : 0;
@@ -156,7 +157,7 @@ static void roundtrip(unsigned id,bool s3d)
     home_hook(APTHOOK_ONWAKEUP,NULL);
     assert(!actions && !sleeps);
     home_hook(APTHOOK_ONSUSPEND,NULL);
-    assert(!stereo && flushed==3 && invalidated==1);
+    assert(!stereo && flushed==3 && invalidated==2);
     assert(!pending[0] && !pending[1]);
     unsigned before=actions;
     home_hook(APTHOOK_ONSLEEP,NULL);

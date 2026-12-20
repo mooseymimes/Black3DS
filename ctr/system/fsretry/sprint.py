@@ -22,6 +22,8 @@ extern const unsigned char *ctr_sprint_whole(const char *,unsigned *);
 extern int ctr_sprint_span(const char *,unsigned,unsigned,void *,unsigned);
 extern void ctr_sprint_memory_hit(const unsigned char *,unsigned);
 static int sprint_requested;
+int ctr_sprint_old;
+unsigned ctr_sprint_pending;
 
 static void sprint_request(void)
 {
@@ -31,8 +33,25 @@ static void sprint_request(void)
     char path[96];
     int n=snprintf(path,sizeof path,"%s/a/0/2/3",root);
     sprint_requested=1;
+    ctr_sprint_pending=0;
     if (n>0 && (size_t)n<sizeof path && kept_may(path)) ctr_sprint_start(root);
     errno=saved;
+}
+
+/* Count only submitted frames. Skipped updates and HOME suspension do
+ * not advance this gate. No stream or game pointer outlives the call. */
+int ctr_sprint_displayed(int field,int visible)
+{
+    if (!ctr_sprint_pending) return 0;
+    if (!field) {
+        ctr_sprint_pending=0;
+        return 0;
+    }
+    if (visible || !--ctr_sprint_pending) {
+        sprint_request();
+        return sprint_requested;
+    }
+    return 0;
 }
 
 static int sprint_read(const BwFsSlot *s,u32 pos,void *dst,u32 len)
@@ -56,8 +75,14 @@ static int sprint_read(const BwFsSlot *s,u32 pos,void *dst,u32 len)
 ''' + anchor)
     anchor = '    if (id==10) haven_start();'
     edit(anchor, anchor + '''
-    if (CTR_SPRINT_ACTIVE && (id==21 || id==73 || (id>=75 && id<=81)))
-        sprint_request();''')
+    if (CTR_SPRINT_ACTIVE && !sprint_requested) {
+        if (id==21 && ctr_sprint_old) {
+            /* Continue can take 167 updates from overlay 21 to a wide
+             * field view. Allow that transition even at full display rate. */
+            if (!bw_thread_beside()) ctr_sprint_pending=180;
+        } else if (id==21 || id==73 || (id>=75 && id<=81))
+            sprint_request();
+    }''')
     anchor = '        haven_memory_hit(s->mem,(u32)len);'
     edit(anchor, anchor + '''
         if (CTR_SPRINT_ACTIVE && sprint_requested) ctr_sprint_memory_hit(s->mem,(u32)len);''')

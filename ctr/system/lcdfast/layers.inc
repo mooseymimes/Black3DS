@@ -4,27 +4,90 @@
 typedef struct {
     u16 map[4096];
     u8 tiles[1024*32], index[SCREEN_PX];
-    u32 size;
+    u32 size, count, dirty;
     s32 x, y;
     int valid;
 } CtrTextPlane;
+
+/* Only the main engine uses this cache. The party and summary layouts
+ * can use all four slots. Other layouts need just the first two. */
+static CtrTextPlane ctr_planes[4];
+
+/* A tile can be used in many rows, in either orientation. Check only
+ * visible entries and all 32 bytes of each referenced character. The
+ * regular HW text maps wrap at powers of two in VRAM screen order. */
+static unsigned ctr_plane_edits(const CtrTextPlane *cache,const G2dBgLayer *bg)
+{
+    const G2dNscr *map=bg->nscr;
+    unsigned w,h;
+    g2d_bg_map_tiles(bg->screen_size,&w,&h);
+    if (!bg->wrap || bg->screen_order!=G2D_BG_ORDER_VRAM || !w || !h ||
+        map->count!=w*h) return ~0u;
+    const unsigned x0=(unsigned)bg->hofs>>3, y0=(unsigned)bg->vofs>>3;
+    const unsigned cols=32+!!(bg->hofs&7), rows=24+!!(bg->vofs&7);
+    unsigned edits=0;
+    for (unsigned row=0;row<rows;++row) {
+        unsigned y=(y0+row)&(h-1);
+        for (unsigned col=0;col<cols;++col) {
+            unsigned x=(x0+col)&(w-1);
+            unsigned pos=g2d_bg_screen_index(x,y,bg->screen_size);
+            unsigned entry=map->entries[pos], off=32*(entry&1023);
+            if (entry!=cache->map[pos] ||
+                memcmp(cache->tiles+off,bg->ncgr->tile_data+off,32)) {
+                edits|=1u<<row;
+                break;
+            }
+        }
+    }
+    return (bg->vofs&7) ? edits|(edits>>1) : edits;
+}
 
 static const u8 *ctr_plane_indices(CtrTextPlane *cache, const G2dBgLayer *bg)
 {
     const G2dNscr *map=bg->nscr;
     const u8 *tiles=bg->ncgr->tile_data;
     const u32 bytes=map->count*sizeof(u16);
-    if (cache->valid && cache->size==bg->screen_size &&
-        cache->x==bg->hofs && cache->y==bg->vofs &&
-        !memcmp(cache->map,map->entries,bytes) &&
-        !memcmp(cache->tiles,tiles,sizeof cache->tiles))
-        return cache->index;
+    unsigned edits=~0u, first=0,last=SCREEN_H;
+    if (cache->valid && cache->size==bg->screen_size && cache->count==map->count) {
+        const int same=!memcmp(cache->map,map->entries,bytes) &&
+                       !memcmp(cache->tiles,tiles,sizeof cache->tiles);
+        if (cache->x==bg->hofs && cache->y==bg->vofs) {
+            if (same) return cache->index;
+            edits=ctr_plane_edits(cache,bg);
+        } else if (same && bg->wrap && bg->screen_size==G2D_BG_SIZE_256x256) {
+            /* A 256-wide map covers one complete horizontal period.
+             * Rotate existing scanlines, then decode only the exposed
+             * vertical strip. Copy in the direction that leaves unread
+             * rows intact, even when scrolling back across the seam. */
+            const unsigned dx=(unsigned)(bg->hofs-cache->x)&255;
+            int dy=((bg->vofs-cache->y+128)&255)-128;
+            if (dy>=-32 && dy<=32) {
+                const int begin=dy>=0 ? 0 : SCREEN_H-1;
+                const int end=dy>=0 ? SCREEN_H-dy : -1-dy;
+                for (int y=begin;y!=end;y+=dy>=0 ? 1 : -1) {
+                    u8 *dst=cache->index+SCREEN_W*y;
+                    u8 *src=cache->index+SCREEN_W*(y+dy);
+                    u8 tmp[SCREEN_W];
+                    if (dst==src) { memcpy(tmp,src,SCREEN_W); src=tmp; }
+                    memcpy(dst,src+dx,SCREEN_W-dx);
+                    if (dx) memcpy(dst+SCREEN_W-dx,src,dx);
+                }
+                if (dy>=0) first=SCREEN_H-dy;
+                else last=-dy;
+            }
+        }
+    }
+    /* Accumulate until a menu consumes the plane. Other render paths
+     * may use the same cache while the menu is closed. */
+    cache->dirty|=edits;
+    cache->count=map->count;
     cache->size=bg->screen_size;
     cache->x=bg->hofs;
     cache->y=bg->vofs;
     memcpy(cache->map,map->entries,bytes);
     memcpy(cache->tiles,tiles,sizeof cache->tiles);
-    for (unsigned y=0;y<SCREEN_H;++y) {
+    for (unsigned y=first;y<last;++y) {
+        if (!(edits&(1u<<(y>>3)))) continue;
         u16 row[SCREEN_W];
         u8 *dst=cache->index+y*SCREEN_W;
         if (g2d_bg_row(bg,y,SCREEN_W,row)) {
@@ -51,7 +114,6 @@ static u32 ctr_plane_blend(u32 fg,u32 bg)
  * these two caches. The latter gets a NULL 3D input with BG0 enabled. */
 static int ctr_text_mix(const Engine *e,const G2dFrameDesc *d,u8 *out)
 {
-    static CtrTextPlane planes[2];
     const G2dLayer3d *world=d->g3d;
     const G2dBlend *blend=d->blend;
     const G2dBgLayer *front=NULL,*back=NULL;
@@ -103,8 +165,8 @@ static int ctr_text_mix(const Engine *e,const G2dFrameDesc *d,u8 *out)
         }
         colors[i]=px;
     }
-    const u8 *under=back ? ctr_plane_indices(planes,back) : NULL;
-    const u8 *over=front ? ctr_plane_indices(planes+1,front) : NULL;
+    const u8 *under=back ? ctr_plane_indices(ctr_planes,back) : NULL;
+    const u8 *over=front ? ctr_plane_indices(ctr_planes+1,front) : NULL;
     if (!world) {
         for (unsigned i=0;i<SCREEN_PX;++i) memcpy(out+4*i,colors+under[i],4);
         return 1;

@@ -48,16 +48,26 @@ static void ctr_bg_ranges(const CtrSubImage *s)
     ctr_ranges.valid=1;
 }
 
+/* BG1 and BG2 of the Save prompt can address a second character page
+ * beyond the mapped 32 KiB. Match gather()'s zeroes on both the initial
+ * snapshot and subsequent comparisons, including live remaps. */
+static const u8 *ctr_panel_bg_page(const G2dHwState *hw,unsigned menu,unsigned page)
+{
+    static const u8 empty[G2D_HW_PAGE_SIZE] __attribute__((aligned(4)));
+    const u8 *p=hw->bg_page[1][page];
+    return !p && menu==CTR_SAVE_PANEL && page==2 ? empty : p;
+}
+
 static int ctr_bg_unchanged(const CtrSubImage *s,const G2dHwState *hw,unsigned menu)
 {
     for (unsigned i=0;i<8;++i)
-        if ((menu&(1u<<i)) && !hw->bg_page[1][i]) return 0;
+        if ((menu&(1u<<i)) && !ctr_panel_bg_page(hw,menu,i)) return 0;
     if (!ctr_ranges.valid) ctr_bg_ranges(s);
     for (unsigned i=0;i<ctr_ranges.count;++i) {
         unsigned start=ctr_ranges.run[i].begin;
         unsigned page=start>>7,offset=(start&127)*128;
         unsigned n=(ctr_ranges.run[i].end-start)*128;
-        const u8 *a=s->pages[page]+offset,*b=hw->bg_page[1][page]+offset;
+        const u8 *a=s->pages[page]+offset,*b=ctr_panel_bg_page(hw,menu,page)+offset;
         if (((uintptr_t)a|(uintptr_t)b)&3) {
             if (memcmp(a,b,n)) return 0;
         } else if (!ctr_words_equal((const u32 *)a,(const u32 *)b,n/4)) return 0;

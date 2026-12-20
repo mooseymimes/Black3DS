@@ -16,6 +16,7 @@
 /* The FIFO implementation is inserted later in the same translation unit. */
 #if defined(__3DS__) && !defined(CTR_MESH_REFERENCE) && !defined(BLACK3DS_EXPERIMENTAL_PACKED)
 #define CTR_SKIN
+#define CTR_JOINT
 #define CTR_RIGID
 #ifndef CTR_SCENERY_REFERENCE
 #define CTR_SCENERY
@@ -33,6 +34,9 @@ static void ctr_skin_reset(void);
 static void ctr_skin_finish(int);
 static u32 ctr_skin_opaque_prefix(void);
 static int ctr_skin_stage(PicaVertex *,u16 *,unsigned *,unsigned *,unsigned *);
+static int ctr_joint_begin(void);
+static int ctr_joint_stage(const G3dGeom *,u32 *,PicaVertex *,u16 *,unsigned *,unsigned *,float,float);
+static int ctr_joint_bind(int);
 #else
 void ctr_prism_geom_stats(unsigned *hits,unsigned *tests) { *hits=*tests=0; }
 unsigned ctr_prism_skin_faces(void) { return 0; }
@@ -41,6 +45,15 @@ unsigned ctr_prism_skin_faces(void) { return 0; }
  * immediately. Draw only when a display or a VRAM capture consumes it. */
 static int pica_pending;
 static unsigned pica_count;
+static int menu_cutout;
+int ctr_menu_scene(unsigned *used)
+{
+    /* A later DS capture may still request the uncomposited frame. Leave
+     * pica_pending intact just as the feedback renderer does. */
+    if (pica_pending!=1 || !menu_cutout || !pica_count) return 0;
+    *used=pica_count;
+    return 1;
+}
 int ctr_scene_wide(void) { return pica_pending>1; }
 int ctr_scene_direct(unsigned backdrop, const PicaTileLayer *hud, const PicaTileLayer *rear,
                      unsigned alpha, int shade, const PicaBattle *battle,unsigned master)
@@ -102,16 +115,25 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
 #ifdef CTR_QUAD_STREAM
     if (CTR_SPRINT_ACTIVE) ctr_quad_stage(buffer,elements);
 #endif
-    unsigned end=0, used=0, first_poly=0;
+    unsigned end=0, used=0, first_poly=0, floor_end=0;
 #ifdef CTR_SKIN
     const int resident=ctr_rigid_begin(g->n_polys);
+    const int joints=ctr_joint_begin() && views && !packed && t->width==320;
     if (!ctr_skin_stage(buffer,elements,&used,&end,&first_poly)) return 0;
 #endif
+    menu_cutout=!views && !packed && !first_poly && t->width==256 &&
+                (!(clear&255) || (clear&255)==255);
     for (u32 i=first_poly; i<g->n_polys;) {
         const G3dPoly p=g->polys[i];
         u32 a=p.attr?p.attr:0x001f00c0, alpha=G3D_ATTR_ALPHA(a);
         if (p.count<3 || p.count>4 || !alpha || !(a&0xc0) || G3D_ATTR_MODE(a)==3) { i++; continue; }
         const G3dTexture *tex=lookup(NULL,i);
+        /* A3I5/A5I3 and fractional polygon opacity need the original
+         * per-pixel six-bit GX blend. Only draw binary cutouts directly. */
+        if (menu_cutout) {
+            unsigned fmt=(p.teximage>>26)&7;
+            if (alpha!=31 || (tex && (fmt==1 || fmt==6))) menu_cutout=0;
+        }
         float du=tex && !packed ? 1.f/(16*tex->width) : 0;
         float dv=tex && !packed ? 1.f/(16*tex->height) : 0;
         const unsigned start=end, fx_first=used;
@@ -120,7 +142,7 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
         const unsigned projection=g->verts[g->idx[p.first]].ctr_perspective;
         const int crop=t->width==320 && !projection;
         const int band=views && tex && tex->height==64 && projection==1 ?
-                       ctr_horizon_band(g,i) : 0;
+                       (i<floor_end ? 2 : ctr_horizon_band(g,i,&floor_end)) : 0;
         const CtrBattler *actor=crop && ctr_battler_ready ? ctr_battler_find(&p) : NULL;
         const float shift=actor ? actor->shift : 0;
         u64 fx_hash=g_lookup_hash;
@@ -146,26 +168,51 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
         }
         unsigned bump=0;
         int light=0;
+        const int simple=!lit && !haze && !surface && !shift && !table && limit==g->n_verts;
+        const int plain=simple && band!=2;
+#ifdef CTR_ATLAS
+        /* A CPU effect or a dynamic vertex batch reads clip coordinates.
+         * Only a confirmed rigid draw can rely on the shader translation. */
+        if (!plain) ctr_pan_materialize(g,&p);
+#endif
 #ifdef CTR_RIGID
-        int rigid=0;
+        int rigid=0,joint=0;
         float move[6];
 #endif
 #ifdef CTR_QUAD_STREAM
         unsigned billboard=0;
         if (shift && CTR_SPRINT_ACTIVE && !lit && !haze && !surface && !table &&
-            !packed && limit==g->n_verts)
+            !packed && limit==g->n_verts) {
+            /* A shifted battle cell can be deferred too. The shift is
+             * fixed at this swap, even if the camera later moves. */
+            ctr_late.active=ctr_late_skip && views && (!tex || rgba==tex->rgba);
             billboard=ctr_quad_stream(g,i,t->width==320,crop,views==2,du,dv,alpha,
                                       shift,buffer,elements,remap,&used,&end);
+        }
         if (billboard) i=billboard;
         else
 #endif
-        if (!lit && !haze && !surface && !shift && !table && band!=2 && limit==g->n_verts) {
 #ifdef CTR_RIGID
-            if (resident && !crop && alpha==31 && (!tex || rgba==tex->rgba))
-                rigid=ctr_rigid_stage(g,&i,buffer,elements,&end,du,dv,views==2,move);
-            if (!rigid)
+        if (resident && simple && !crop && alpha==31 && (!tex || rgba==tex->rgba) &&
+            (band!=2 || CTR_TEMPO_ACTIVE) &&
+            (rigid=ctr_rigid_stage(g,&i,buffer,elements,&end,du,dv,views==2,move))) {
+            /* The battle floor uses T in [64,128] on a 64px texture.
+             * The shader adds this exact period to 1-T/64 after any
+             * integral UV scroll. Keep vertical clamping in both paths. */
+            if (band==2) move[5]+=1.f;
+        } else
+#endif
+        if (plain) {
+#ifdef CTR_RIGID
+            if (joints && projection==1 && alpha==31 && !band &&
+                !style && !actor && (!tex || rgba==tex->rgba))
+                joint=ctr_joint_stage(g,&i,buffer,elements,&used,&end,du,dv);
+            if (!joint)
 #endif
             {
+#ifdef CTR_ATLAS
+                ctr_pan_materialize(g,&p);
+#endif
 #ifdef CTR_LATE
                 /* CPU glow extraction reads these positions during staging. */
                 ctr_late.active=ctr_late_skip && views && !packed && (!tex || rgba==tex->rgba);
@@ -245,6 +292,7 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
         }
 #ifdef CTR_RIGID
         if (rigid && !pica_rigid_batch(move[0],move[1],move[2],move[3],move[4],move[5])) return 0;
+        if (joint && !ctr_joint_bind(joint)) return 0;
 #endif
     }
     if ((range.clip>>24) || (range.tex>>16)) return -1;
@@ -265,7 +313,11 @@ static int pica_scene(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3, int v
     int ready=pica_stage(t,cc,cd,d3,views,g_hw.geom.n_verts>=512);
     return ready<0 ? pica_stage(t,cc,cd,d3,views,0) : ready;
 #else
-    return pica_stage(t,cc,cd,d3,views,0);
+    const int ready=pica_stage(t,cc,cd,d3,views,0);
+#ifdef CTR_ATLAS
+    if (!ready) ctr_pan_materialize(&g_hw.geom,NULL);
+#endif
+    return ready;
 #endif
 }
 

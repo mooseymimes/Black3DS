@@ -68,9 +68,10 @@ static void home_hook(APT_HookType type, void *arg)
     u8 *bottom = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     if (!top || !bottom || top == (u8 *)home_frame.top ||
         bottom == (u8 *)home_frame.bottom) return;
-    /* The upper image may have been produced by display transfer.
-     * The lower one is always CPU-written and already flushed. */
+    /* Both displays can now come from GX. CPU writes are flushed at
+     * submission. Invalidate before reading either completed image. */
     if (R_FAILED(GSPGPU_InvalidateDataCache(home_frame.top, 400*240*4))) return;
+    if (R_FAILED(GSPGPU_InvalidateDataCache(home_frame.bottom, 320*240*4))) return;
     if (!home_copy(top, home_frame.top, 400*240)) return;
     /* A packed preview replaces one cached touch image. Discard both
      * kinds of dirty tracking even if the final cache flush fails. */

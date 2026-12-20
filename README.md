@@ -12,6 +12,8 @@ Black3DS brings a native ARM11 build of Pokémon Black to Nintendo 3DS using the
 - **Widescreen effects** let rain, sunlight and other battle particles reach the sides of the top screen. Field weather keeps its original texture scale and scrolling speed. Supported moves draw their scrolling backgrounds across the wide view.
 - **Battle Lab** supports solo and local battles. Its CPU options are Easy, Original, Smart, Hard and Expert.
 - **Party EXP Share** is an optional setting under Difficulty → Quality of Life. Everyone who fought earns full EXP. Eligible teammates who sat out earn half.
+- **Quality of Life** also includes Auto-Run, Instant Text, Quick EXP Messages and Smooth Battles.
+- **Graphics and menus** reuse scenery vertices across repeated objects and keep unchanged parts of menu screens in memory. The PICA200 can transform compatible animated meshes in either stereo or 2D mode. It can also scale and rotate both screens together on busy menu frames.
 - **HOME handling** prepares a 2D preview and releases cached read-only game files before suspension. It reopens the active files before gameplay resumes.
 
 **Hardware checks** — This version changes how the 3DS samples the battle horizon to address small dark specks. The emulator did not reproduce the reported dots. The horizon change and the previous HOME Menu crash fix still need hardware confirmation. Save before testing HOME. To exit directly, finish an in-game save and hold **START + SELECT** for two seconds.
@@ -57,6 +59,21 @@ With `EIDOS_SOURCE` set, run `python3 -B ctr/wide/tests/run.py` to check stereo 
 
 In the field press **X**, then **Y** for Graphics or **R** for Difficulty. The 3D slider controls depth. **L + R + X** switches between widescreen and 4:3.
 
+On an Old 3DS or original 2DS, a normal SD launch targets 30 displayed frames per second in the field and up to 60 in battle. Game logic and input still target 60 updates per second. The New 3DS family keeps its existing full-rate default. Actual frame rates depend on the scene.
+
+**SD logging is off by default.** An ordinary launch leaves any existing `boot.log` untouched. Game saves, settings and crash reports still work. The following optional files go in `/3ds/Black3DS/`. Use empty files without extensions and remove them to restore the defaults.
+
+| Files | Behavior on an SD launch |
+| --- | --- |
+| `fps30` | Target 30 field frames per second without logging. |
+| `timings` | Record performance with full-rate field rendering. |
+| `timings` and `fps30` | Record performance with a 30 FPS field target. |
+| `diagnostics` | Enable test captures and logging. Use a separate test profile. |
+
+A profiled SD launch replaces `boot.log` and records timing reports every 300 game updates. Copy it before the next profiled launch if you want to keep it.
+
+For **Wi-Fi profiling**, press **Y** in Homebrew Launcher and send the executable from a PC with a 3dslink sender that accepts console logs. This streams reports to the PC without writing `boot.log` unless `timings` is present. Opening an executable installed by FTP is a regular SD launch.
+
 Use **Screen → Wide** for the new effects. Scenes that depend on a flat backdrop, a display capture or a complex screen mask can still use 4:3. The lower screen keeps its normal layout.
 
 | Main game difficulty | How it plays |
@@ -72,11 +89,33 @@ Battle Lab ranks random teams for coverage, complementary roles, weather, Trick 
 
 Solo opponents adapt to recent switching and move patterns. The small `ai-card1.dat` through `ai-card3.dat` files hold aggregate counts and a trainer ID for each adventure. Solo Lab uses `ai-lab.dat`. These files stay on that console. Delete them with the game closed to reset the history. Revealed moves, items and abilities are forgotten after each battle.
 
-### Party EXP Share
+### Quality of Life
 
-Open the field menu with **X**, press **R**, then tap **Party EXP Share** under **Quality of Life** or press **Y**. Press **A** to apply or **B** to cancel. The preference applies across Save Cards and defaults to off. Old difficulty settings still load.
+In the field, press **X → R → L** or tap **More** on the Difficulty screen. Tap a row to toggle it, or choose with **↑/↓** and toggle with **←/→** or **Y**. Press **A** to apply, **B** to cancel, or **L** to return to Difficulty. Pressing **Y** on the main Difficulty screen still toggles Party EXP Share.
 
-When enabled, each healthy participant gets full level-scaled EXP and each healthy reserve gets half, with a minimum of one point when eligible. The held Exp. Share adds no extra payout. Eggs and fainted Pokémon are excluded. The usual level cap, training bonuses, effort values and level-up prompts still apply. Battle Lab and local battles do not award story EXP.
+These preferences apply across Save Cards on this console. Existing difficulty and Party EXP settings carry over. Each new option starts off.
+
+| Setting | Effect |
+| --- | --- |
+| Party EXP Share | Each healthy participant earns full level-scaled EXP. Each healthy reserve earns half, with a minimum of one point when eligible. |
+| Quick EXP Messages | With Party EXP Share on, two or more ordinary gains from a defeated opponent share one message showing the count and combined EXP. Bonus messages, level-ups and move choices stay separate. |
+| Auto-Run | Run where the game allows it. Hold **B** to walk. |
+| Instant Text | Print ordinary text in batches. Page prompts, scripted pauses, scrolling and special text speeds still work. |
+| Smooth Battles | On Old 3DS and original 2DS, repeated slow frames temporarily switch the battle display to one render every two updates. Full-rate drawing resumes once the scene gets cheaper to draw. |
+
+Party EXP Share applies to wild and trainer battles. The held Exp. Share adds no extra payout in this mode. Eggs and fainted Pokémon are excluded. The usual level cap, training bonuses, effort values and level-up prompts still apply. Battle Lab and local battles do not award story EXP.
+
+Field data can stay in memory across battles and full-screen menus. The cache uses up to 248 KiB of extra memory for three large archive reads and falls back to SD reads when that memory is unavailable.
+
+### Rendering
+
+The renderer shares work between the ARM11 and PICA200. The CPU interprets game graphics commands, checks visibility, sorts draws and prepares materials. Repeated placements of a rigid mesh can share one GPU vertex range. Each placement keeps its own draw and camera offset. For eligible animated meshes, the vertex shader uses joint matrices and applies per-eye depth. The renderer keeps the CPU path when a pose could introduce rounding differences, a material needs software effects or a draw is incomplete.
+
+On the touch screen, Graphics and Difficulty cover the running game's display. They skip hidden display work and refresh when their settings change.
+
+On supported frames the PICA200 draws layers in Party, Summary, Bag, Pokédex, Options and the front of the Trainer Card. The game reuses unchanged tiles and sprites and preloads Party and Summary data. It falls back to software for unsupported effects. To compare a visual issue with the previous renderer, create an empty `/3ds/Black3DS/cpulayers` file and relaunch. Remove it to restore GPU menu layers.
+
+Compatible static scenery can skip repeated graphics command processing. Battles reuse geometry for translated poses and batch more floor and sprite draws.
 
 ### Move an adventure
 
@@ -92,9 +131,22 @@ The following checks use synthetic or locally generated test data.
 gcc -std=c11 -O1 -Wall -Wextra -no-pie -fsanitize=address,undefined \
   ctr/present/tests/home.c -o /tmp/black3ds-home
 /tmp/black3ds-home
+for test in auto_cadence objects bands dual_lcd report_batch report_writer; do
+  gcc -std=c11 -O1 -Wall -Wextra -no-pie -fsanitize=address,undefined \
+    "ctr/present/tests/$test.c" -pthread -lm -o "/tmp/black3ds-$test" && "/tmp/black3ds-$test"
+done
+gcc -std=c11 -O1 -Wall -Wextra -no-pie -fsanitize=address,undefined -Ictr \
+  ctr/system/fifo/test_instances.c -o /tmp/black3ds-instances
+/tmp/black3ds-instances
+# Requires EIDOS_SOURCE pointing to the unmodified Eidos source used for the build
+python3 -B ctr/system/fifo/test_joint.py
+SANITIZE=1 python3 -B ctr/system/lcdfast/test_regions.py
+SANITIZE=1 python3 -B ctr/system/lcdfast/test_native.py
+python3 -B ctr/system/fsretry/test_sprint_delay.py
 SANITIZE=1 python3 -B ctr/system/fsretry/test_share.py
 python3 -B ctr/slots/trade_test.py
 # Requires the same ALETHEIA_SOURCE as the build
+python3 -B ctr/qol/test_field.py
 python3 -B ctr/difficulty/tests/test_party_exp.py
 # Use the private workspace printed by build.sh
 python3 -B ctr/wide/tests/status.py "$HOME/black3ds-private/cards.XXXXXXXX"
