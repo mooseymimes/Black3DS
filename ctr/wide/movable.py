@@ -1,4 +1,4 @@
-"""Normalize DS display addresses and field map pointers for movable RAM."""
+"""Normalize DS display addresses and overlay pointers for movable RAM."""
 from pathlib import Path
 import sys
 
@@ -6,6 +6,29 @@ import sys
 def patch(root):
     source = root / "tools/dsaddr.py"
     s = source.read_text()
+    # A second spelling of the register-writing brightness helper occurs
+    # in the field and menu transitions. It takes the same address argument.
+    alias = '("G2x_ChangeBlendBrightness_",)'
+    aliases = '("G2x_ChangeBlendBrightness_", "DWCi_WindowG2x_ChangeBlendBrightness_")'
+    if aliases not in s:
+        if s.count(alias) != 1:
+            raise RuntimeError(f"Unexpected brightness aliases in {source}")
+        s = s.replace(alias, aliases)
+        source.write_text(s)
+    # A process table may live in a different overlay from its callbacks.
+    # Resolve raw entries only at dispatch, after the target is resident.
+    # Never cache the answer back into a table shared between overlays.
+    proc = '''#include "procsys.h"
+extern void (*bw_ovl_code_entry(u32))(void);
+extern void bw_panic(const char *, u32, const char *);
+static inline ProcFunc ctr_proc_callback(ProcFunc fn)
+{
+    if (((uptr)fn >> 24) != 2u) return fn;
+    ProcFunc compiled = (ProcFunc)bw_ovl_code_entry((u32)(uptr)fn);
+    if (!compiled)
+        bw_panic("PROCSYS", (u32)(uptr)fn, "unresolved overlay callback");
+    return compiled;
+}'''
     old = "    rewrites, residue = analyse(src)\n    if not rewrites:\n"
     # Xtransceiver maps BG to banks A+D. They are consecutive in the DS
     # window but separate in movable RAM. The high page animation can copy
@@ -52,6 +75,34 @@ extern void MIi_CpuCopy32(const void *, void *, u32);'''
         src = _need(src, "MIi_CpuClear32(0,(void *)HW_BG_VRAM,0x40000);", {clear!r})
     elif name.replace(chr(92), "/").endswith("arm9/gx_load2d.c"):
         src = _need(src, {dma!r}, {cpu_vram!r})
+    elif name.replace(chr(92), "/").endswith("arm9/procsys.c"):
+        src = _need(src, '#include "procsys.h"', {proc!r})
+        for phase in ("init", "main", "end"):
+            fn = "proc->data->" + phase
+            src = _need(src, fn + "(proc,", "ctr_proc_callback(" + fn + ")(proc,")
+    elif name.replace(chr(92), "/").endswith("arm9/nns_g2d_oam_manager.c"):
+        src = _need(src, "(void *)(offset + 0x400 + 0x7000000)", "(void *)(0x07000400u + offset)")
+        src = _need(src, "(void *)(offset + HW_OAM)", "(void *)(0x07000000u + offset)")
+    elif name.replace(chr(92), "/").endswith("arm9/gx_vramcnt.c"):
+        for addr, field in (("0x2150E5E", "sub_bg"), ("0x2150E60", "sub_obj")):
+            src = _need(src, "disableBankForX_((u16 *)((int)" + addr + "))",
+                        "disableBankForX_(&gGXState.vramCnt." + field + ")")
+    elif name.replace(chr(92), "/").endswith("ov018/intrude_subdisp.c"):
+        src = _need(src, "MIi_CpuClear16(0, HW_DB_BG_PLTT, 2)",
+                    "MIi_CpuClear16(0, (void *)HW_DB_BG_PLTT, 2)")
+    elif name.replace(chr(92), "/").endswith("ov121/mystery_album.c"):
+        # dsaddr recognizes a base followed by an offset, in that order.
+        for offset in ("byteOffset", "(u32)CLACT_GetPaletteVramAddress(ui->paletteHandle,ui->screenId)",
+                       "CLACT_GetPaletteVramAddress(album->ui->paletteHandle,album->ui->screenId)"):
+            for base in ("HW_OBJ_PLTT", "HW_DB_OBJ_PLTT"):
+                src = _need(src, "(" + offset + "+" + base + ")", "(" + base + "+" + offset + ")")
+    elif name.replace(chr(92), "/").endswith("ov123/gsync_disp.c"):
+        src = _need(src, "(void *)(imageProxy.characterBase+0x6400000)",
+                    "(void *)(0x06400000u + imageProxy.characterBase)")
+    elif name.replace(chr(92), "/").endswith("ov210/zknsearch_main.c"):
+        for var, reg in (("ra", "REG_BLDCNT_ADDR"), ("rb", "REG_DB_BLDCNT_ADDR")):
+            src = _need(src, "uptr " + var + " = " + reg + ";",
+                        "uptr " + var + " = (uptr)(volatile u16 *)" + reg + ";")
     elif name.replace(chr(92), "/").endswith("ov131/p_status.c"):
         # The summary screen hides its palette address behind a local enum
         # variable. Expose the cast to dsaddr so both colors use bw_ds_ptr.
@@ -71,6 +122,15 @@ extern void MIi_CpuCopy32(const void *, void *, u32);'''
         if s.count(old) != 1:
             raise RuntimeError(f"Unexpected address rewriter in {source}")
         source.write_text(s.replace(old, new))
+
+    source = root / "stubs/ov/patch_ov121_mystery.c"
+    s = source.read_text()
+    old = "(void *)(size_t)0x04000050u"
+    new = "bw_ds_ptr(0x04000050u)"
+    if new not in s:
+        if s.count(old) != 1:
+            raise RuntimeError(f"Unexpected display register in {source}")
+        source.write_text("extern void *bw_ds_ptr(unsigned int);\n" + s.replace(old, new))
 
     # The map type table is an array of 21 entries. Overlay annotations
     # only describe the controller pointer in the first row. Normalize

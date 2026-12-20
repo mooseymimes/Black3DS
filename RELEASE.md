@@ -1,15 +1,17 @@
-## Black3DS Save Cards · v0.1.0-rc.4
+## Black3DS Save Cards · v0.1.0-rc.5
 
-This source-only release fixes a crash when opening **Pokémon → Summary** from the party screen. It also corrects how the port reads display settings and copies ribbon graphics. All difficulty levels and Party EXP Share from [rc.3](https://github.com/mooseymimes/Black3DS/releases/tag/v0.1.0-rc.3) remain available.
+This source-only release fixes a crash when opening the **Trainer Card** from the badge screen. Some menus store their actions in a different game module from the one that runs them. Black3DS now resolves those actions when the menu opens, updates or closes.
 
-### Update from rc.3
+The update also corrects graphics memory access in Pokédex search, screen fades, sprite transfers and the Mystery Gift album. It includes the [Pokémon Summary fix from rc.4](https://github.com/mooseymimes/Black3DS/releases/tag/v0.1.0-rc.4), all difficulty levels and Party EXP Share.
 
-1. Download **Black3DS-Cards-v0.1.0-rc.4-source.zip** and follow the [local build instructions](https://github.com/mooseymimes/Black3DS/blob/v0.1.0-rc.4/README.md#build-locally). You need your own unmodified English cartridge dump, the pinned Eidos checkout, compatible Aletheia sources and the Linux or WSL build tools.
+### Update from rc.3 or rc.4
+
+1. Download **Black3DS-Cards-v0.1.0-rc.5-source.zip** and follow the [local build instructions](https://github.com/mooseymimes/Black3DS/blob/v0.1.0-rc.5/README.md#build-locally). Supply your own unmodified English cartridge dump, the pinned Eidos checkout, compatible Aletheia sources and the Linux or WSL toolchain.
 2. Back up the entire `/3ds/Black3DS/saves/` folder, including `trades/`.
-3. If you have the matching rc.3 game data, replace only `/3ds/Black3DS/Black3DS.3dsx` with the executable from your local build. Keep your existing saves and settings.
+3. With matching game data, replace only `/3ds/Black3DS/Black3DS.3dsx` with the executable from your local build. Keep your existing saves and settings.
 
 ### Verification
 
-Azahar logged 40 invalid memory accesses on the original route through Summary and Stats. The new build opened Summary twice and returned to the overworld both times with zero invalid accesses. A separate regression test covers the text colors, both display registers, ribbon graphics and sprite transfers across video memory pages.
+The previous build jumped to a DS address when opening the Trainer Card. Azahar reproduced the same fault address and return address seen on hardware. The ARM11 build passed two replays through the badge screen and Trainer Card. Checks also covered opening the Bag, Options, Pokédex list and save prompt.
 
-The ARM11 build and the widescreen, stereo and weather checks passed. Gameplay on a physical 3DS still needs confirmation. The earlier HOME Menu and battle horizon changes also await hardware confirmation. Save before trying HOME.
+Regression tests covered menu callbacks, screen registers, palette updates, sprite transfers and video memory banks. Pokédex search and the Mystery Gift album were checked in generated code. Physical console gameplay, HOME Menu stability and the earlier battle horizon changes still need hardware confirmation. Save before trying HOME.
