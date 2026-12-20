@@ -97,6 +97,7 @@ python3 -B ctr/slots/trade_test.py
 # Requires the same ALETHEIA_SOURCE as the build
 python3 -B ctr/difficulty/tests/test_party_exp.py
 # Use the private workspace printed by build.sh
+python3 -B ctr/wide/tests/status.py "$HOME/black3ds-private/cards.XXXXXXXX"
 python3 -B ctr/difficulty/tests/test_observations.py "$HOME/black3ds-private/cards.XXXXXXXX"
 ```
 

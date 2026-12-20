@@ -1,4 +1,4 @@
-"""Normalize the game's LCDC clears and field map pointers for movable RAM."""
+"""Normalize DS display addresses and field map pointers for movable RAM."""
 from pathlib import Path
 import sys
 
@@ -26,6 +26,23 @@ def patch(root):
     MIi_CpuClear32(0,(void *)0x06020000u,0x20000);"""
     decl = '''#include "../arm9/nns_g2d_res_types.h"
 extern void MIi_CpuCopy32(const void *, void *, u32);'''
+    # GX_LoadOBJ passes DS addresses to DMA, which maps each VRAM page.
+    # Its CPU fallback (including the ribbon's last 32-byte tile) needs
+    # that mapping too. Preserve the DMA path and non-VRAM destinations.
+    dma = """        MI_DmaCopy32(dmaNo, src, dest, size);
+    } else {"""
+    cpu_vram = """        MI_DmaCopy32(dmaNo, src, dest, size);
+    } else if (((uptr)dest >> 24) == 6u) {
+        uptr addr = (uptr)dest;
+        while (size) {
+            u32 chunk = 0x4000u - (addr & 0x3fffu);
+            if (chunk > size) chunk = size;
+            MIi_CpuCopy32(src, bw_ds_ptr(addr), chunk);
+            src = (const u8 *)src + chunk;
+            addr += chunk;
+            size -= chunk;
+        }
+    } else {"""
     new = f'''    # The two LCDC clears in ov020/event_mapchange.c use a shifted literal.
     src = src.replace("(void *)(0x1a << 22)", "(void *)0x06800000u")
     if name.replace(chr(92), "/").endswith("ov174/local_tvt_chara.c"):
@@ -33,6 +50,22 @@ extern void MIi_CpuCopy32(const void *, void *, u32);'''
         src = _need(src, {copy!r}, {split!r})
     elif name.replace(chr(92), "/").endswith("ov174/local_tvt_sys.c"):
         src = _need(src, "MIi_CpuClear32(0,(void *)HW_BG_VRAM,0x40000);", {clear!r})
+    elif name.replace(chr(92), "/").endswith("arm9/gx_load2d.c"):
+        src = _need(src, {dma!r}, {cpu_vram!r})
+    elif name.replace(chr(92), "/").endswith("ov131/p_status.c"):
+        # The summary screen hides its palette address behind a local enum
+        # variable. Expose the cast to dsaddr so both colors use bw_ds_ptr.
+        src = _need(src, "enum {{ BASE=(HW_PLTT_SUB_BG + 0x1c0) }} base=BASE;",
+                    "TextPalette *base = (TextPalette *)(HW_PLTT_SUB_BG + 0x1c0);")
+    elif name.replace(chr(92), "/").endswith("ov131/p_sta_oam.c"):
+        # Make each display register visible to the address rewriter.
+        src = _need(src, "*(volatile u32 *)(screen == 0 ? REG_DISPCNT_MAIN : REG_DISPCNT_SUB)",
+                    "(screen == 0 ? *(volatile u32 *)REG_DISPCNT_MAIN : *(volatile u32 *)REG_DISPCNT_SUB)")
+    elif name.replace(chr(92), "/").endswith("ov131/p_sta_ribbon.c"):
+        # vramBase points just beyond the OBJ bank. Translate the address
+        # of each row after subtracting its offset, never the end pointer.
+        src = PRELUDE_DECL + "\\n" + _need(src, "(void *)(vramBase-(i+1)*0x660)",
+                                         "bw_ds_ptr(vramBase-(i+1)*0x660)")
 ''' + old
     if new not in s:
         if s.count(old) != 1:
