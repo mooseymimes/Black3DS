@@ -33,4 +33,8 @@ unsigned lab_roll(unsigned pool, const uint16_t taken[6], uint32_t *seed);
  * mode 2 (saved party). Levels 5..100 by 5, size 1..6. Returns 0 on error. */
 int lab_resolve(LabMon out[6], const LabSide *side, unsigned pool,
                 int doubles, uint32_t *seed);
+
+/* Select a starting roll. Both peers still use lab_resolve to reproduce it. */
+uint32_t lab_team_seed(const LabSide sides[2], unsigned pool, int doubles,
+                       unsigned weather, unsigned room, uint32_t seed);
 #endif

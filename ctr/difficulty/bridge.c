@@ -1,5 +1,7 @@
 /* Local ARM11 battle adapter. Use the port's real structures, legal move
  * mask and action setters. No DS pointers, patched binaries or save edits. */
+#include <stdio.h>
+#include <string.h>
 #include "ov093.h"
 #include "ov093/btl_main.h"
 #include "ov093/btl_client.h"
@@ -10,11 +12,19 @@
 #include "ov093/btl_field.h"
 #include "arm9/gf_standard.h"
 #include "arm9/poke_tool.h"
+#include "arm9/mystatus.h"
 #include "telemetry.h"
 #include "ai.h"
 #include "strategy.h"
+#include "plan.h"
 
 extern unsigned ctr_difficulty;
+extern unsigned ctr_party_exp;
+extern int bw_slots_current(void);
+#ifdef CTR_LAB
+extern int lab_is_local(void);
+extern int lab_ai_active(void);
+#endif
 extern const AiMoveData g_host_moves[];
 extern const int g_host_move_count;
 
@@ -35,12 +45,71 @@ typedef BtlClient Client;
 #define CL_PARTY(c) ((c)->sideData)
 #define PokeCon_GetFrontMon BTL_SIDE_GetPokeAtPosThunk
 #include "battle_view.inc"
+#include "observations.inc"
 
-/* The upstream DS module would clear its BSS on load. Here the game code
- * stays resident across battles. Forget old switch habits and teammates. */
+int ctr_team_exp_enabled(void)
+{
+#ifdef CTR_LAB
+    if (lab_ai_active()) return 0;
+#endif
+    return ctr_party_exp == 1;
+}
+
+static void observe_foe(AiMon *m, BattleMon *raw)
+{
+    if (!raw) return;
+    int mask = BTL_POKEPARAM_IsIllusionActive(raw);
+    struct PokemonParam *display = mask ? BTL_POKEPARAM_GetDisplayMon(raw) : 0;
+    unsigned species = display ? POKE_TOOL_GetPartyValue(display,5,0) : m->species;
+    unsigned form = display ? POKE_TOOL_GetPartyValue(display,0x6f,0) : (unsigned)Mon_Get(raw,0x13);
+    estimate_foe(m,species,form,mask);
+}
+
+static u8 switch_in[2];
+static Client *human_partner;
+
+/* Only the Lab's local CPU partner is offered the lead's committed plan. */
+void ctr_ai_partner_plan(Client *c)
+{
+    human_partner = c;
+}
+
+static void partner_action(AiView *v, Client *c, u8 side)
+{
+    if (!v->ally.present) return;
+    if (human_partner == c && c->slotIndex == 1) {
+        BattleMon *lead = BTL_SLOT_GetPoke(c->sideData,0);
+        union BtlAction *a = c->actions;
+        if (!lead || BTL_CLIENT_IsActionForced(c,lead,NULL)) return;
+        AiPlan p = {.valid=1, .poke_id=v->ally.poke_id};
+        if (BTL_ACTION_GetKind(a) == 1) {
+            p.move = BTL_ACTION_GetFightMove(a);
+            p.target_pos = a->fight.targetPos;
+            if (!p.move || p.move >= g_host_move_count) return;
+            ai_partner_plan(v,&p);
+        } else if (BTL_ACTION_GetKind(a) == 3) {
+            p.kind = AI_ACT_SWITCH;
+            switch_in[side] = a->change.memberIndex;
+        } else return;
+        v->plan = p;
+    } else if (s_plan[side].valid && s_plan_turn[side] == v->turn &&
+               s_plan[side].poke_id == v->ally.poke_id) {
+        v->plan = s_plan[side];
+    }
+    if (v->plan.valid && v->plan.kind == AI_ACT_SWITCH &&
+        switch_in[side] < v->party_count && c->slotCount == 2) {
+        v->ally = v->party[switch_in[side]];
+        v->ally.active = 0;
+    }
+}
+
+/* Only bounded aggregate tendencies may survive a battle. */
 void ctr_battle_reset(void)
 {
     ai_habits_reset(&s_hab);
+    profile = -1;
+    human_partner = NULL;
+    memset(revealed,0,sizeof revealed);
     __builtin_memset(s_have_switched, 0, sizeof s_have_switched);
     __builtin_memset(s_plan, 0, sizeof s_plan);
     s_sf = 0;
@@ -54,7 +123,6 @@ static int battle_mode(Client *c)
 #ifdef CTR_LAB
     /* The Lab uses non-story facility rules and can also request a move
      * for the player's partner. Neither is a story trainer client. */
-    extern int lab_ai_active(void);
     if (lab_ai_active() && ctr_difficulty && ctr_difficulty <= 3 &&
         c->main && c->side && c->sideData && !c->isComm)
         return BTL_MAIN_GetRule(c->main) ? DOUBLE : SINGLE;
@@ -73,7 +141,8 @@ static int battle_mode(Client *c)
 
 int ctr_battle_switching(Client *c)
 {
-    return battle_mode(c) == SINGLE;
+    int mode = battle_mode(c);
+    return mode == SINGLE || (mode == DOUBLE && ctr_difficulty >= 2);
 }
 
 static int wild_choice(AiView *v, AiDecision *d, BattleMon *me, BattleMon *foes[2])
@@ -121,6 +190,7 @@ int ctr_battle_choose(Client *c, const u8 *legal)
     AiView v;
     AiDecision d = {0};
     build_view(&v, c, me, foes[0]);
+    observe_foe(&v.foe,foes[0]);
     v.self_pos = pos;
     v.foe_pos = fp[0];
     if (dbl) {
@@ -128,38 +198,72 @@ int ctr_battle_choose(Client *c, const u8 *legal)
         v.foe_bench = bench_behind(mm,pc,fp[0]);
         if (foes[1]) {
             fill_mon(&v.foe2,foes[1]);
-            v.foe2.active = 1;
+            observe_foe(&v.foe2,foes[1]);
             v.foe2_pos = fp[1];
             v.foe2_bench = bench_behind(mm,pc,fp[1]);
         }
         BattleMon *ally = live_front(pc,v.ally_pos);
-        if (ally) { fill_mon(&v.ally,ally); v.ally.active = 1; }
+        if (ally) {
+            fill_friend(&v.ally,ally);
+            v.ally.active = 1;
+            u8 allowed[4];
+            BTL_CLIENT_BuildUsableMoveMask(c,ally,allowed);
+            for (int i=0; i<4; ++i) if (!allowed[i]) v.ally.pp[i]=0;
+        }
+        if (mode == DOUBLE) partner_action(&v,c,side);
+        human_partner = NULL;
     }
     for (int i=0; i<4; ++i)
         if (!legal[i]) v.self.pp[i] = 0;
-    if (mode == SINGLE && Party_CountAlive(c->sideData)>1) {
+    if (ctr_battle_switching(c) && Party_CountAlive(c->sideData)>c->slotCount) {
         u8 blocker;
         u16 ability;
-        v.can_switch = BTL_CLIENT_GetEscapeBlocker(c, me, &blocker, &ability) == 4;
+        u8 slots[AI_MAX_PARTY], mask=0;
+        unsigned count=BTL_CLIENT_ListAbleMons(c,slots);
+        for (unsigned i=0; i<count; ++i)
+            if (slots[i]<v.party_count && !BTL_CLIENT_HasSlotInOrder(c,slots[i]) &&
+                !(v.plan.valid && v.plan.kind==AI_ACT_SWITCH && c->slotCount==2 &&
+                  switch_in[side]==slots[i])) mask |= 1u<<slots[i];
+        for (int i=0; i<v.party_count; ++i)
+            if (i!=v.self_slot && !(mask & (1u<<i))) v.party[i].present=0;
+        v.can_switch = mask && BTL_CLIENT_GetEscapeBlocker(c,me,&blocker,&ability)==4;
     }
     if (mode == WILD) {
         if (!wild_choice(&v,&d,me,foes)) return 0;
     } else {
-        if (dbl && s_plan[side].valid && s_plan_turn[side] == v.turn &&
-            s_plan[side].poke_id != v.self.poke_id) v.plan = s_plan[side];
-        if (side) {
+        int learn = side;
+#ifdef CTR_LAB
+        if (lab_is_local()) learn = 0;
+#endif
+        if (learn) {
+            if (profile < 0) {
+#ifdef CTR_LAB
+                if (lab_ai_active()) load_profile(0,0);
+                else
+#endif
+                {
+                    struct MyStatus *trainer = BTL_MAIN_GetPlayerStatus(mm);
+                    int slot = bw_slots_current();
+                    if (trainer && slot>0) load_profile(slot,MYSTATUS_GetId(trainer));
+                }
+            }
             ai_habits_observe(&s_hab,&v);
             v.habits = &s_hab;
         }
         ai_choose_action(&v,&d);
-        if (side) ai_habits_note(&s_hab,&v,&d);
+        if (learn) ai_habits_note(&s_hab,&v,&d);
     }
-    if (mode == SINGLE && d.kind == AI_ACT_SWITCH && v.can_switch &&
+    if (d.kind == AI_ACT_SWITCH && v.can_switch &&
         d.switch_slot < v.party_count && d.switch_slot != v.self_slot &&
         v.party[d.switch_slot].present && v.party[d.switch_slot].hp &&
         !BTL_CLIENT_HasSlotInOrder(c,d.switch_slot)) {
         BTL_CLIENT_SetSlotOrder(c,c->slotIndex,d.switch_slot);
         BTL_ACTION_SetChange(c->actionCursor,c->slotIndex,d.switch_slot);
+        if (dbl) {
+            s_plan[side] = d.plan;
+            s_plan_turn[side] = v.turn;
+            switch_in[side] = d.switch_slot;
+        }
         s_last_switch_turn[c->clientId&3] = v.turn;
         s_have_switched[c->clientId&3] = 1;
         ctr_event("AI switch",ctr_difficulty,v.turn);
@@ -184,15 +288,31 @@ int ctr_battle_choose(Client *c, const u8 *legal)
 
 int ctr_battle_order(Client *c, u8 *list, unsigned count, BattleMon *opponent)
 {
-    if (count < 2 || count > AI_MAX_PARTY || !ctr_battle_switching(c) ||
+    int mode=battle_mode(c);
+    if (count < 2 || count > AI_MAX_PARTY || (mode!=SINGLE && mode!=DOUBLE) ||
         !BTL_MAIN_GetServerFlow(c->main)) return 0;
     AiView v;
     int score[AI_MAX_PARTY];
     build_view(&v,c,0,opponent);
-    v.foe.active = 0;
+    observe_foe(&v.foe,opponent);
+    if (profile >= 0) v.habits = &s_hab;
     for (unsigned i=0; i<count; ++i) {
         if (list[i] >= v.party_count) return 0;
         score[i] = ai_replacement_score(&v,list[i]);
+    }
+    if (mode==DOUBLE && v.foe_pos<4) {
+        BattleMon *other=live_front(c->side,v.foe_pos^2);
+        if (other) {
+            v.foe=(AiMon){0};
+            fill_mon(&v.foe,other);
+            observe_foe(&v.foe,other);
+            v.foe_pos^=2;
+            for (unsigned i=0; i<count; ++i) {
+                int second=ai_replacement_score(&v,list[i]);
+                int worst=second<score[i] ? second : score[i];
+                score[i]+=second+worst;
+            }
+        }
     }
     for (unsigned i=1; i<count; ++i) {
         u8 slot = list[i];

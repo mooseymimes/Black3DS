@@ -8,20 +8,37 @@ export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 export DEVKITARM=${DEVKITARM:-$DEVKITPRO/devkitARM}
 export PATH=$DEVKITPRO/tools/bin:$DEVKITARM/bin:$PATH
 die() { echo "Black3DS: $*" >&2; exit 1; }
-for cmd in git tar gcc cmake ninja python3 arm-none-eabi-gcc 3dsxtool picasso smdhtool; do
-    command -v "$cmd" >/dev/null || die "Missing $cmd. See README.md."
+[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || die 'Usage: bash build.sh [--check]'
+missing=0
+problem() { echo "Black3DS: $*" >&2; missing=1; }
+for cmd in git tar gcc cmake ninja python3 realpath mktemp arm-none-eabi-{gcc,gcc-ar,gcc-ranlib,size} 3dsxtool picasso smdhtool; do
+    command -v "$cmd" >/dev/null || problem "Missing command: $cmd"
 done
-[[ -f "${BLACK_ROM:-}" ]] || die 'Set BLACK_ROM to your English IRBO cartridge dump.'
+for path in "$DEVKITPRO"/libctru/{include/{3ds,citro3d}.h,lib/{libctru,libcitro3d}.a} \
+            "$DEVKITARM"/{bin/arm-none-eabi-gcc,arm-none-eabi/lib/3dsx.specs}; do
+    [[ -r "$path" ]] || problem "Missing 3DS toolchain file: $path"
+done
+if command -v python3 >/dev/null; then
+    python3 -c 'import sys; sys.exit(sys.version_info < (3,11))' || problem 'Use Python 3.11 or newer.'
+fi
+rev=f2ba5cfb1bd21a5ce98f2402139f8d1ed05c7ccd
+eidos=${EIDOS_SOURCE:-../eidos}
+aletheia=${ALETHEIA_SOURCE:-../aletheia-main}
+[[ -f "${BLACK_ROM:-}" ]] || problem 'Set BLACK_ROM to your English IRBO cartridge dump.'
+[[ $(git -C "$eidos" rev-parse HEAD 2>/dev/null) == "$rev" ]] || problem "Set EIDOS_SOURCE to a Git checkout at $rev."
+[[ -f "$aletheia/tools/assets/narc.py" && -d "$aletheia/src/game" &&
+   -f "$aletheia/layout/function_addrs.tsv" && -f "$aletheia/LICENSE" ]] ||
+    problem 'Set ALETHEIA_SOURCE to the Aletheia source folder. See README.md.'
+(( missing == 0 )) || die 'Resolve the issues above and run bash build.sh --check again.'
 BLACK_ROM=$(realpath "$BLACK_ROM")
 export BLACK_ROM
-rev=f2ba5cfb1bd21a5ce98f2402139f8d1ed05c7ccd
-eidos=$(realpath "${EIDOS_SOURCE:-../eidos}")
-aletheia=$(realpath "${ALETHEIA_SOURCE:-../aletheia-main}")
-[[ $(git -C "$eidos" rev-parse HEAD) == "$rev" ]] || die "Expected Eidos $rev"
-[[ -f "$aletheia/tools/assets/narc.py" && -d "$aletheia/src/game" && -f "$aletheia/LICENSE" ]] ||
-    die 'Missing Aletheia sources. Set ALETHEIA_SOURCE.'
-python3 - "$BLACK_ROM" <<'PY'
+eidos=$(realpath "$eidos")
+aletheia=$(realpath "$aletheia")
+python3 - "$BLACK_ROM" "$aletheia" <<'PY'
 import hashlib, pathlib, sys
+layout = pathlib.Path(sys.argv[2]) / "layout/function_addrs.tsv"
+if hashlib.sha256(layout.read_bytes()).hexdigest() != "7b887cf017f862cc2841288deeebbf2b00403d04c5d5f6d3d4aaf7fa93697727":
+    print("Warning: Aletheia layout differs from the tested version. Build hooks may differ.", file=sys.stderr)
 h = hashlib.sha1()
 with pathlib.Path(sys.argv[1]).open("rb") as f:
     for chunk in iter(lambda: f.read(1024*1024), b""):
@@ -33,6 +50,15 @@ PY
 parent=$(realpath -m "${BLACK_BUILD:-$HOME/black3ds-private}")
 case "$parent/" in "$src/"*) die "Choose BLACK_BUILD outside the release checkout." ;; esac
 mkdir -p "$parent"
+if [[ ${1:-} == --check ]]; then
+    python3 - "$parent" <<'PY'
+import pathlib, sys, tempfile
+with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp:
+    (pathlib.Path(tmp) / "link").symlink_to(".", target_is_directory=True)
+PY
+    echo "Black3DS prerequisites found. Private build folder: $parent"
+    exit 0
+fi
 B=$(mktemp -d "$parent/cards.XXXXXXXX")
 export BLACK_BUILD="$B"
 echo "Private workspace: $B"

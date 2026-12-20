@@ -1,4 +1,4 @@
-"""Compile the sibling Hard AI project as ARM11 C. Never load its ARM9 code."""
+"""Compile the bundled Hard AI project as ARM11 C."""
 from pathlib import Path
 import shutil
 import sys
@@ -45,7 +45,7 @@ BINDINGS = (
 
 CMAKE = r"""
 set(ctr_ai "${CMAKE_CURRENT_SOURCE_DIR}/ctr_ai")
-foreach(unit btl_client btl_main)
+foreach(unit btl_client btl_main btl_server_flow)
     set(ctr_battle_unit "${CMAKE_BINARY_DIR}/ovl/boot/src/src/game/ov093/${unit}.c")
     add_custom_command(OUTPUT "${ctr_battle_unit}" APPEND
         COMMAND ${Python3_EXECUTABLE} "${CTR_ROOT}/difficulty/hooks.py" "${ctr_battle_unit}"
@@ -63,7 +63,7 @@ set_property(SOURCE "${CTR_ROOT}/difficulty/bridge.c" APPEND PROPERTY COMPILE_OP
 
 def stage(dest, build):
     dest.mkdir(exist_ok=True)
-    for name in ("ai.h", "damage.c", "decide.c", "plan.c", "plan.h", "strategy.c", "strategy.h"):
+    for name in ("ai.h", "damage.c", "decide.c", "plan.c", "plan.h", "strategy.c", "strategy.h", "tactics.inc"):
         shutil.copyfile(HARD / name, dest / name)
     generate_ai_tables(dest, build)
     apply(dest)

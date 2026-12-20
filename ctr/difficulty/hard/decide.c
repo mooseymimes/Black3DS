@@ -8,6 +8,7 @@
 #endif
 
 #define NEVER (-1000)
+extern unsigned ctr_difficulty;
 
 /* debug snapshot of the last decision (read by tools/scenario_test.py) */
 int g_ai_dbg[12];
@@ -439,6 +440,8 @@ static int is_damaging(u16 mv)
 }
 
 static void choose_doubles(const AiView *v, AiDecision *out);
+static void tactical_singles(const AiView *v, AiDecision *out);
+static int replacement_value(const AiView *v, const AiMon *c);
 
 int ai_switch_score(const AiView *v, const AiMon *c, const AiMon *f, u16 f_best, int *taken)
 {
@@ -626,6 +629,7 @@ void ai_choose_action(const AiView *v, AiDecision *out)
         out->kind = AI_ACT_SWITCH;
         out->switch_slot = sw.slot;
     }
+    if (!v->wild && ctr_difficulty >= 2) tactical_singles(v, out);
 }
 
 int ai_replacement_score(const AiView *v, int slot)
@@ -656,7 +660,8 @@ int ai_replacement_score(const AiView *v, int slot)
     faster = outspeeds(v, c, &v->self_side, f, &v->foe_side);
     sc = off * 2 - def_max + (faster ? 20 : 0);
     if (def_max >= 100 && !(faster && off >= 100)) sc -= 40;   /* likely OHKO'd first */
-    if (slot == ace) sc -= 15;   /* keep the ace for later unless clearly best */
+    if (ctr_difficulty >= 3 && !v->wild) sc += replacement_value(v, c);
+    else if (slot == ace) sc -= 15;   /* keep the ace for later unless clearly best */
 #ifdef AI_DEBUG
     printf("    repl slot %d species %d off %d def %d -> %d\n", slot, c->species, off, def_max, sc);
 #endif
@@ -1050,30 +1055,19 @@ static void dbl_plan(const AiView *v, const Tgt *t, int n, int slot, const s16 *
 }
 
 /* what our chosen move should do, for the partner deciding after us */
-static void fill_plan(const AiView *v, AiDecision *out, const Tgt *t, int n)
+static void plan_hits(const AiView *v, AiPlan *p, const Tgt *t, int n)
 {
-    AiPlan *p = &out->plan;
     const AiMon *s = &v->self;
-    u16 mv = s->moves[out->move_slot];
+    u16 mv = p->move;
     const AiMoveData *md = ai_move(mv);
     int k, spread = md->target == 4 || md->target == 5;
     int hits = n + (md->target == 4 && up(&v->ally));
-    {
-        u32 i;
-        u8 *raw = (u8 *)p;
-        for (i = 0; i < sizeof *p; i++) raw[i] = 0;
-    }
-    p->valid = 1;
-    p->kind = out->kind;
-    p->poke_id = s->poke_id;
-    p->move = mv;
-    p->target_pos = out->target_pos;
-    if (out->kind != AI_ACT_MOVE || !is_damaging(mv) || md->target == 9) return;
+    if (p->kind != AI_ACT_MOVE || !mv || !is_damaging(mv) || md->target == 9) return;
     for (k = 0; k < n; k++) {
         const AiView *w;
         u16 lo, hi;
         int d;
-        if (t[k].pos >= 4 || (!spread && t[k].pos != out->target_pos)) continue;
+        if (t[k].pos >= 4 || (!spread && t[k].pos != p->target_pos)) continue;
         w = aim(v, t[k].m, t[k].pos, 0, spread && hits >= 2 ? 75 : 0);
         d = exp_damage(w, s, &w->foe, &w->foe_side, mv, &lo, &hi);
         p->dmg[t[k].pos] = d;
@@ -1082,7 +1076,16 @@ static void fill_plan(const AiView *v, AiDecision *out, const Tgt *t, int n)
     }
 }
 
-static void choose_doubles(const AiView *v, AiDecision *out)
+static void fill_plan(const AiView *v, AiDecision *out, const Tgt *t, int n)
+{
+    out->plan = (AiPlan){.valid=1, .kind=out->kind, .poke_id=v->self.poke_id,
+                        .move=out->kind == AI_ACT_MOVE ? v->self.moves[out->move_slot] : 0,
+                        .target_pos=out->target_pos};
+    plan_hits(v, &out->plan, t, n);
+}
+
+/* Generate all move/target rows for one partner without selecting a pair yet. */
+static void rank_doubles(const AiView *v, AiDecision *out, AiMixDbl *mix)
 {
     const AiMon *s = &v->self;
     Tgt t[2];
@@ -1169,21 +1172,33 @@ static void choose_doubles(const AiView *v, AiDecision *out)
                 for (k = 0; k < n; k++) x->part[foe_index(v, &t[k])] = (s16)per[i][k];
             x->fixed = (s16)(shape[i] == SH_ALLY ? out->score[i] : fixed[i]);
         }
-        pick = ai_mix_choose_dbl(v, v->habits, c, nc, &seed, &g_ai_mixd);
+        pick = ai_mix_choose_dbl(v, v->habits, c, nc, &seed, mix);
         if (pick >= 0) {
             out->move_slot = c[pick].slot;
             out->target_pos = c[pick].aim == AIM_FOE ? v->foe_pos : c[pick].aim == AIM_FOE2 ? v->foe2_pos :
                               out->slot_target[c[pick].slot];
         }
-        g_ai_dbg[8] = 0x100 | g_ai_mixd.gated | (nc << 4);
+        g_ai_dbg[8] = 0x100 | mix->gated | (nc << 4);
     } else {
         g_ai_dbg[8] = 0;
     }
+}
+
+#include "tactics.inc"
+
+static void choose_doubles(const AiView *v, AiDecision *out)
+{
+    const AiMon *s = &v->self;
+    Tgt t[2];
+    int n = targets(v, t);
+    rank_doubles(v, out, &g_ai_mixd);
+    if (!n) return;
     fill_plan(v, out, t, n);
+    if (!v->wild && ctr_difficulty >= 2) tactical_doubles(v, out, t, n);
 
     g_ai_dbg[0] = 0x10 | (n << 8) | (up(&v->ally) << 12) | (partner_plan(v) << 13);
-    g_ai_dbg[1] = best;
-    g_ai_dbg[2] = threat;
+    g_ai_dbg[1] = out->score[out->move_slot];
+    g_ai_dbg[2] = hit_pct(v, &v->foe, &v->self, &v->self_side) + hit_pct(v, &v->foe2, &v->self, &v->self_side);
     g_ai_dbg[3] = out->target_pos | (out->move_slot << 4);
     g_ai_dbg[4] = v->party_count | (v->self_slot << 8);
     g_ai_dbg[5] = s->hp | (s->maxhp << 16);

@@ -103,8 +103,7 @@ static int weather_of(const AiView *w)
     return w->weather;
 }
 
-/* end-of-turn damage on m (negative = healing) on the turn-th turn from now, % of its current hp */
-static int resid_pct(const AiView *w, const AiMon *m, int turn)
+static int residual_units(const AiView *w, const AiMon *m, int turn)
 {
     int r = 0, wx = weather_of(w);   /* sixteenths of max hp */
     if (!m->hp) return 0;
@@ -127,7 +126,20 @@ static int resid_pct(const AiView *w, const AiMon *m, int turn)
     if (wx == WEATHER_RAIN && m->ability == ABILITY_RAIN_DISH) r -= 1;
     if (wx == WEATHER_RAIN && m->ability == ABILITY_DRY_SKIN) r -= 2;
     if (m->item == ITEM_LEFTOVERS || (m->item == ITEM_BLACK_SLUDGE && has_type(m, TYPE_POISON))) r -= 1;
-    return r * 100 * m->maxhp / 16 / m->hp;
+    return r;
+}
+
+int ai_plan_residual(const AiView *v, const AiMon *m, int turn)
+{
+    int units = residual_units(v, m, turn);
+    if (m->vflags & V_LEECH_SEED && m->ability != ABILITY_MAGIC_GUARD) units += 2;
+    int hp = units * m->maxhp / 16;
+    return hp || !units ? hp : units < 0 ? -1 : 1;
+}
+
+static int resid_pct(const AiView *w, const AiMon *m, int turn)
+{
+    return m->hp ? residual_units(w, m, turn) * 100 * m->maxhp / 16 / m->hp : 0;
 }
 
 /* turns until def drops: hits of p_boost for the first boost_turns turns, then p_plain;

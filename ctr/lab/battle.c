@@ -32,6 +32,7 @@
 
 extern unsigned ctr_difficulty;
 extern int ctr_battle_choose(BtlClient *, const u8 *);
+extern void ctr_ai_partner_plan(BtlClient *);
 extern const ProcData *bw_dsref_ov088_d_021BD66C;
 
 enum { PLAYER, OPPONENT };
@@ -287,7 +288,13 @@ static int cpu_action(BtlClient *client)
         BTL_CLIENT_SetStruggleAction(client->actionCursor, client, mon);
         return 1;
     }
-    if (lab_match.ai >= SMART && ctr_battle_choose(client, legal)) return 1;
+    if (lab_match.ai >= SMART) {
+        /* Only the trainer's second slot reaches this branch. Slot zero's
+         * action is already in client->actions, including the chosen target.
+         * Refresh every decision so backing up cannot leave a stale plan. */
+        ctr_ai_partner_plan(client);
+        if (ctr_battle_choose(client, legal)) return 1;
+    }
     if (lab_match.ai == ORIGINAL) {
         if (!client->recorder)
             client->recorder = TR_AI_Create(client->main, BTL_MAIN_GetServerFlow(client->main),

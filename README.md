@@ -11,13 +11,18 @@ Black3DS brings a native ARM11 build of Pokémon Black to Nintendo 3DS using the
 - **Battle depth** keeps the player's side at its original depth, increases the distance to the opponent and keeps dialogue and health bars at screen depth.
 - **Widescreen effects** let rain, sunlight and other battle particles reach the sides of the top screen. Field weather keeps its original texture scale and scrolling speed. Supported moves draw their scrolling backgrounds across the wide view.
 - **Battle Lab** supports solo and local battles. Its CPU options are Easy, Original, Smart, Hard and Expert.
+- **Party EXP Share** is an optional setting under Difficulty → Quality of Life. Everyone who fought earns full EXP. Eligible teammates who sat out earn half.
 - **HOME handling** prepares a 2D preview and releases cached read-only game files before suspension. It reopens the active files before gameplay resumes.
 
 **Hardware checks** — This version changes how the 3DS samples the battle horizon to address small dark specks. The emulator did not reproduce the reported dots. The horizon change and the previous HOME Menu crash fix still need hardware confirmation. Save before testing HOME. To exit directly, finish an in-game save and hold **START + SELECT** for two seconds.
 
 ## Build locally
 
-Use Linux or WSL with Git, Bash, tar, GCC, Python 3.11 or later, CMake, Ninja and a devkitPro 3DS toolchain. The build uses devkitARM, libctru, citro3d, picasso, smdhtool and 3dsxtool. Use a filesystem with symbolic links for the working directory.
+The source ZIP includes Hard AI and all difficulty levels. To build a playable SD package, you need a build environment and the three local inputs below. The script runs offline once you have them.
+
+1. Use Linux or WSL on Windows. Keep the private build folder under your Linux home directory so symbolic links work.
+2. Install the host tools Bash, Git, tar, GCC, Python 3.11+, CMake 3.16+ and Ninja. On Ubuntu 24.04 in WSL, use `sudo apt install bash git tar build-essential python3 cmake ninja-build`.
+3. Set up the devkitPro 3DS toolchain. It supplies the ARM compiler (devkitARM), the 3DS libraries (libctru and citro3d), and the shader and packaging tools (picasso, smdhtool and 3dsxtool). The desktop GCC builds a small extractor that runs on your PC.
 
 | Input | Expected local content |
 | --- | --- |
@@ -25,20 +30,21 @@ Use Linux or WSL with Git, Bash, tar, GCC, Python 3.11 or later, CMake, Ninja an
 | `EIDOS_SOURCE` | A local Eidos Git checkout at `f2ba5cfb1bd21a5ce98f2402139f8d1ed05c7ccd` |
 | `ALETHEIA_SOURCE` | A compatible local Aletheia source tree with `src`, `layout`, `tools` and `LICENSE`. The tested layout file `layout/function_addrs.tsv` has SHA-256 `7b887cf017f862cc2841288deeebbf2b00403d04c5d5f6d3d4aaf7fa93697727`. |
 
-Hard AI lives in `ctr/difficulty/hard/`. The build generates move data, identifiers, upgraded trainer teams and Battle Lab tables from your cartridge data. It needs only the original dump.
+The build generates move data, species estimates, upgraded trainer teams and Battle Lab tables from the original dump. You can skip the separate Hard project, a patched ROM, an emulator, and Nintendo's SDK. A console and DSP firmware are only needed to play on hardware with sound.
 
 Run these commands from the release folder, substituting your own paths.
 
 ```bash
-export DEVKITPRO=/opt/devkitpro
 export EIDOS_SOURCE="$HOME/src/eidos"
 export ALETHEIA_SOURCE="$HOME/src/aletheia-main"
 export BLACK_ROM="$HOME/dumps/black.nds"
-export BLACK_BUILD="$HOME/black3ds-private"
-JOBS=6 bash build.sh
+bash build.sh --check
+bash build.sh
 ```
 
-Each run creates a fresh directory below `BLACK_BUILD` and prints the path to `port/Black3DS-Cards-SD.zip`. Keep all generated output private. It includes extracted game files and a game-specific executable.
+`--check` lists missing tools or inputs and checks the cartridge hash and workspace permissions without compiling. The build defaults to `DEVKITPRO=/opt/devkitpro`, `BLACK_BUILD=$HOME/black3ds-private` and `JOBS=6`. Override these only if needed.
+
+Each build creates a fresh directory below `BLACK_BUILD` and prints the path to `port/Black3DS-Cards-SD.zip`. Keep all generated output private. It includes extracted game files and a game-specific executable.
 
 With `EIDOS_SOURCE` set, run `python3 -B ctr/wide/tests/run.py` to check stereo projection, weather sprites and scrolling backgrounds on Linux or WSL. These tests use synthetic scenes and need no cartridge data.
 
@@ -56,9 +62,21 @@ Use **Screen → Wide** for the new effects. Scenes that depend on a flat backdr
 | Main game difficulty | How it plays |
 | --- | --- |
 | Original | Default game logic and teams |
-| Smart | Predicts switches, compares damage and coordinates double battles with the original teams |
-| Hard | Adds improved moves, IVs, held items and supplies while keeping trainer levels and species |
-| Expert | Adds checks for priority, two-attack finishes and likely switch-ins |
+| Smart | Compares damage, predicts switches and looks for combinations with the original teams |
+| Hard | Projects two turns in singles and evaluates paired actions in doubles. Story trainers get upgraded moves, IVs, held items and supplies at their original levels |
+| Expert | Projects up to three turns in singles, weighs alternative replies and tries to preserve a late-game finisher |
+
+Smart, Hard and Expert use a visible HP bar, estimated stats, likely attacks and moves seen in battle. They can learn from ability announcements and held item activations. Projections use expected damage and selected effects, and stop when an active Pokémon faints. Some unusual interactions remain approximate.
+
+Battle Lab ranks random teams for coverage, complementary roles, weather, Trick Room and doubles safety. In Partner battles, your CPU teammate can account for your chosen move, target or switch. The local battle protocol still sends each trainer's final actions.
+
+Solo opponents adapt to recent switching and move patterns. The small `ai-card1.dat` through `ai-card3.dat` files hold aggregate counts and a trainer ID for each adventure. Solo Lab uses `ai-lab.dat`. These files stay on that console. Delete them with the game closed to reset the history. Revealed moves, items and abilities are forgotten after each battle.
+
+### Party EXP Share
+
+Open the field menu with **X**, press **R**, then tap **Party EXP Share** under **Quality of Life** or press **Y**. Press **A** to apply or **B** to cancel. The preference applies across Save Cards and defaults to off. Old difficulty settings still load.
+
+When enabled, each healthy participant gets full level-scaled EXP and each healthy reserve gets half, with a minimum of one point when eligible. The held Exp. Share adds no extra payout. Eggs and fainted Pokémon are excluded. The usual level cap, training bonuses, effort values and level-up prompts still apply. Battle Lab and local battles do not award story EXP.
 
 ### Move an adventure
 
@@ -76,6 +94,10 @@ gcc -std=c11 -O1 -Wall -Wextra -no-pie -fsanitize=address,undefined \
 /tmp/black3ds-home
 SANITIZE=1 python3 -B ctr/system/fsretry/test_share.py
 python3 -B ctr/slots/trade_test.py
+# Requires the same ALETHEIA_SOURCE as the build
+python3 -B ctr/difficulty/tests/test_party_exp.py
+# Use the private workspace printed by build.sh
+python3 -B ctr/difficulty/tests/test_observations.py "$HOME/black3ds-private/cards.XXXXXXXX"
 ```
 
 ## Distribution

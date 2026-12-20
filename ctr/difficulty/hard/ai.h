@@ -61,6 +61,7 @@ enum { WEATHER_NONE = 0, WEATHER_SUN, WEATHER_RAIN, WEATHER_HAIL, WEATHER_SAND }
 #define V_FIRST_TURN    (1u << 19) /* entered this turn (Fake Out works) */
 #define V_EMBARGO       (1u << 20)
 #define V_HEAL_BLOCK    (1u << 21)
+#define V_UNBURDEN      (1u << 22) /* actually lost an item since entering */
 
 typedef struct {
     u16 species;
@@ -83,6 +84,9 @@ typedef struct {
     u8 present;             /* slot holds a usable mon */
     u8 poke_id;             /* engine pokeID (ROM adapter) */
     u8 active;              /* on the field (engine simulator usable) */
+    u16 weight;             /* tenths of a kg, before ability and item modifiers */
+    u8 hidden_type, hidden_power; /* Hidden Power from IVs, zero if unknown */
+    u16 friendship;         /* friendship + 1, zero if unknown */
 } AiMon;
 
 typedef struct {
@@ -103,6 +107,8 @@ typedef struct {
     u16 move;
     u16 dmg[4];                 /* expected damage dealt to the mon at each position */
     u8 ko_sure, ko_maybe;       /* bit per position: min roll / max roll knocks it out */
+    u8 follow_id, follow_pos;   /* allied battler and target for a planned follow-up */
+    u16 follow_move;            /* zero when there is no recommendation */
 } AiPlan;
 
 typedef struct {
@@ -136,6 +142,7 @@ typedef struct {
     u8 grudge_pos;              /* foe whose last move targeted us (0xFF = none) */
     /* trainer battles: what this player has done so far (strategy.h); 0 = priors only */
     const struct AiHabits *habits;
+    u8 magic_room;              /* held item effects temporarily disabled */
 } AiView;
 
 enum { AI_ACT_MOVE = 0, AI_ACT_SWITCH = 1 };
@@ -165,6 +172,7 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
 int ai_type_mult16(u8 atk_type, const AiMon *def);   /* 16 = neutral */
 int ai_effective_speed(const AiView *v, const AiMon *m, const AiSide *side);
 u8 ai_move_type(const AiView *v, const AiMon *atk, u16 move);
+int ai_uses_gem(const AiView *v, const AiMon *atk, u16 move);
 int ai_is_immune(const AiView *v, const AiMon *atk, const AiMon *def, u16 move);
 int ai_acc_pct(const AiView *v, const AiMon *atk, const AiMon *def, u16 move);   /* hit chance % */
 

@@ -92,6 +92,8 @@ def hard_lab(assets):
 def generate(assets):
     from ndsrom import Narc
     from gen5text import decode_file
+    from gamedata import CHART, effectiveness
+    from tier1 import DOUBLES_ONLY, UTILITY, WEATHER_ABUSERS
 
     def archive(path):
         return Narc.parse((assets / "data" / path).read_bytes()).files
@@ -99,6 +101,9 @@ def generate(assets):
     messages = archive("a/0/0/2")
     names = decode_file(messages[70])
     move_names = decode_file(messages[203])
+    abilities = decode_file(messages[182])
+    weather = [WEATHER_ABUSERS[key] for key in ("rain", "sun", "sand", "hail")]
+    utility = set().union(*(group for group, _ in UTILITY.values()))
     personal = archive("a/0/1/6")
     moves = archive("a/0/2/1")
     icons = archive("a/0/0/7")
@@ -111,6 +116,7 @@ def generate(assets):
     if len(moves) != MOVES or len(move_names) != MOVES or len(bands) != COUNT * 20:
         raise ValueError("Mismatched Battle Lab resources")
     catalog = ['{0,0,0,0,0,{0,0},"RANDOM"}']
+    profiles = ["{0}"]
     bitmap = bytearray()
     for sp in range(1, COUNT + 1):
         width, height, packed = icon(icons[sp * 2 + 7])
@@ -120,15 +126,36 @@ def generate(assets):
             raise ValueError(f"Invalid catalog entry for species {sp}")
         meta = numbers([len(bitmap), width, height, pal, flags[sp]])
         catalog.append(f"{{{meta},{{{numbers(types)}}},{label(names[sp], 10)}}}")
+        # Rank a rental using species data only. The ability roll happens
+        # in the engine, so only rely on Levitate when it is guaranteed.
+        raw = personal[sp]
+        possible = {abilities[a] for a in raw[0x18:0x1a] if a}
+        chart = [effectiveness(t, types) for t in range(17)]
+        if possible == {"Levitate"}:
+            chart[4] = 0
+        weak = sum(1 << t for t, mult in enumerate(chart) if mult > 16)
+        resist = sum(1 << t for t, mult in enumerate(chart) if mult < 16)
+        immune = sum(1 << t for t, mult in enumerate(chart) if not mult)
+        benefit = sum(1 << i for i, (traits, _) in enumerate(weather) if possible & traits)
+        hp, attack, defense, speed, special, sp_def = raw[:6]
+        bulk = (2 * hp + defense + sp_def) // 4
+        profiles.append("{" + numbers([weak, resist, immune, attack, special, speed, bulk, benefit]) + "}")
         bitmap.extend(packed)
-    move_data = ['{0,""}']
+    move_data = ['{0}']
     for i in range(1, MOVES):
         if moves[i][0] >= 17:
             raise ValueError(f"Bad move type for {i}")
-        move_data.append(f"{{{moves[i][0]},{label(move_names[i], 12)}}}")
+        raw, name = moves[i], move_names[i]
+        benefit = sum(1 << j for j, (_, attacks) in enumerate(weather) if name in attacks)
+        support = 2 if name in DOUBLES_ONLY else int(name in utility)
+        meta = numbers([raw[0], raw[2], raw[3], raw[20], benefit, support])
+        move_data.append(f"{{{meta},{label(name, 12)}}}")
+    coverage = [str(sum(1 << t for t, mult in enumerate(row) if mult > 4)) for row in CHART]
     tables = [
         ("LabSpecies lab_catalog[]", catalog),
-        ("struct { uint8_t type; char name[13]; } lab_moves[]", move_data),
+        ("LabProfile lab_profiles[]", profiles),
+        ("LabMove lab_moves[]", move_data),
+        ("uint32_t lab_coverage[]", coverage),
         ("uint32_t lab_palette[]", [hex(v) + "u" for v in colors]),
         ("uint8_t lab_icons[]", [numbers(bitmap[i:i+32]) for i in range(0, len(bitmap), 32)]),
         ("uint16_t lab_move_sets[][8]", ["{" + numbers(m) + "}" for m in move_sets]),

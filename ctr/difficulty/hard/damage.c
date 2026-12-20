@@ -71,12 +71,38 @@ static int weather_active(const AiView *v)
     return v->weather;
 }
 
-static int grounded(const AiView *v, const AiMon *m)
+static int mold_breaker(const AiMon *m)
 {
-    if (v->gravity) return 1;
-    if (m->item == ITEM_IRON_BALL) return 1;
-    if (has_type(m, TYPE_FLYING) || m->ability == ABILITY_LEVITATE) return 0;
-    return 1;
+    return m->ability == ABILITY_MOLD_BREAKER || m->ability == ABILITY_TURBOBLAZE ||
+           m->ability == ABILITY_TERAVOLT;
+}
+
+static u16 active_item(const AiView *v, const AiMon *m)
+{
+    return (v->magic_room || (m->vflags & V_EMBARGO) || m->ability == ABILITY_KLUTZ) ? 0 : m->item;
+}
+
+/* Plates and gems use the same order. The extra Normal entry is gem only. */
+static const u8 item_types[] = {
+    TYPE_FIRE, TYPE_WATER, TYPE_ELECTRIC, TYPE_GRASS, TYPE_ICE, TYPE_FIGHTING,
+    TYPE_POISON, TYPE_GROUND, TYPE_FLYING, TYPE_PSYCHIC, TYPE_BUG, TYPE_ROCK,
+    TYPE_GHOST, TYPE_DRAGON, TYPE_DARK, TYPE_STEEL, TYPE_NORMAL
+};
+
+/* Resolve immunities per type so Earthquake vs a grounded Flying/Steel target
+ * still hits Steel super effectively. Mold Breaker bypasses only abilities. */
+static int move_mult16(const AiView *v, const AiMon *atk, const AiMon *def, u8 type)
+{
+    int scrappy = atk->ability == ABILITY_SCRAPPY && (type == TYPE_NORMAL || type == TYPE_FIGHTING);
+    int grounded = type == TYPE_GROUND && (v->gravity || active_item(v, def) == ITEM_IRON_BALL);
+    int mult = 16;
+    for (int i = 0; i < 2; ++i) {
+        u8 t = def->types[i];
+        if ((i && t == def->types[0]) || (grounded && t == TYPE_FLYING) || (scrappy && t == TYPE_GHOST))
+            continue;
+        mult = mult * s_chart[type][t] / 2;
+    }
+    return mult;
 }
 
 u8 ai_move_type(const AiView *v, const AiMon *atk, u16 move)
@@ -84,6 +110,8 @@ u8 ai_move_type(const AiView *v, const AiMon *atk, u16 move)
     const AiMoveData *md = ai_move(move);
     if (atk->ability == ABILITY_NORMALIZE)
         return TYPE_NORMAL;
+    if (move == MOVE_HIDDEN_POWER && atk->hidden_type && atk->hidden_type <= TYPE_DARK)
+        return atk->hidden_type;
     if (move == MOVE_WEATHER_BALL) {
         switch (weather_active(v)) {
         case WEATHER_SUN: return TYPE_FIRE;
@@ -92,9 +120,25 @@ u8 ai_move_type(const AiView *v, const AiMon *atk, u16 move)
         case WEATHER_SAND: return TYPE_ROCK;
         }
     }
-    if (move == MOVE_JUDGMENT || move == MOVE_TECHNO_BLAST)
-        return md->type;  /* plates/drives are not given to trainers */
+    if (move == MOVE_JUDGMENT || move == MOVE_TECHNO_BLAST) {
+        u16 item = active_item(v, atk);
+        if (move == MOVE_JUDGMENT && item >= ITEM_FLAME_PLATE && item <= ITEM_IRON_PLATE)
+            return item_types[item - ITEM_FLAME_PLATE];
+        if (move == MOVE_TECHNO_BLAST && item >= ITEM_DOUSE_DRIVE && item <= ITEM_CHILL_DRIVE) {
+            static const u8 drives[] = { TYPE_WATER, TYPE_ELECTRIC, TYPE_FIRE, TYPE_ICE };
+            return drives[item - ITEM_DOUSE_DRIVE];
+        }
+    }
     return md->type;
+}
+
+/* The Pledge moves are excluded by the engine's gem-use handler. */
+int ai_uses_gem(const AiView *v, const AiMon *atk, u16 move)
+{
+    u16 item = active_item(v, atk);
+    return item >= ITEM_FIRE_GEM && item <= ITEM_NORMAL_GEM &&
+           move != MOVE_FIRE_PLEDGE && move != MOVE_WATER_PLEDGE && move != MOVE_GRASS_PLEDGE &&
+           ai_move(move)->category != CAT_STATUS && ai_move_type(v, atk, move) == item_types[item - ITEM_FIRE_GEM];
 }
 
 /* abilities that make a move do nothing (attacker without Mold Breaker) */
@@ -102,14 +146,11 @@ int ai_is_immune(const AiView *v, const AiMon *atk, const AiMon *def, u16 move)
 {
     const AiMoveData *md = ai_move(move);
     u8 t = ai_move_type(v, atk, move);
-    int mold = atk->ability == ABILITY_MOLD_BREAKER || atk->ability == ABILITY_TURBOBLAZE ||
-               atk->ability == ABILITY_TERAVOLT;
+    int mold = mold_breaker(atk);
     if (md->category != CAT_STATUS || md->power) {
-        if (ai_type_mult16(t, def) == 0) {
-            if (!(atk->ability == ABILITY_SCRAPPY && (t == TYPE_NORMAL || t == TYPE_FIGHTING)))
-                return 1;
-        }
-        if (t == TYPE_GROUND && !grounded(v, def) && !mold)
+        if (!move_mult16(v, atk, def, t)) return 1;
+        if (t == TYPE_GROUND && !v->gravity && active_item(v, def) != ITEM_IRON_BALL &&
+            (active_item(v, def) == ITEM_AIR_BALLOON || (!mold && def->ability == ABILITY_LEVITATE)))
             return 1;
     }
     if (mold)
@@ -124,7 +165,7 @@ int ai_is_immune(const AiView *v, const AiMon *atk, const AiMon *def, u16 move)
     case ABILITY_SAP_SIPPER:
         return t == TYPE_GRASS;
     case ABILITY_WONDER_GUARD:
-        return md->category != CAT_STATUS && ai_type_mult16(t, def) <= 16;
+        return md->category != CAT_STATUS && move_mult16(v, atk, def, t) <= 16;
     }
     return 0;
 }
@@ -133,26 +174,37 @@ int ai_effective_speed(const AiView *v, const AiMon *m, const AiSide *side)
 {
     int s = stage_apply(m->stat[STAT_SPE], m->stage[STAGE_SPE]);
     int w = weather_active(v);
-    if (m->item == ITEM_CHOICE_SCARF) s = s * 3 / 2;
-    if (m->item == ITEM_IRON_BALL || m->item == ITEM_MACHO_BRACE || m->item == ITEM_POWER_ANKLET ||
-        m->item == ITEM_POWER_BAND || m->item == ITEM_POWER_BELT || m->item == ITEM_POWER_BRACER ||
-        m->item == ITEM_POWER_LENS || m->item == ITEM_POWER_WEIGHT)
-        s /= 2;
+    u16 item = active_item(v, m);
+    u32 mod = 4096;
+    if (item == ITEM_CHOICE_SCARF) mod = chain12(mod, 6144);
+    if (item == ITEM_IRON_BALL || item == ITEM_MACHO_BRACE || item == ITEM_POWER_ANKLET ||
+        item == ITEM_POWER_BAND || item == ITEM_POWER_BELT || item == ITEM_POWER_BRACER ||
+        item == ITEM_POWER_LENS || item == ITEM_POWER_WEIGHT)
+        mod /= 2;
     if ((m->ability == ABILITY_SWIFT_SWIM && w == WEATHER_RAIN) ||
         (m->ability == ABILITY_CHLOROPHYLL && w == WEATHER_SUN) ||
         (m->ability == ABILITY_SAND_RUSH && w == WEATHER_SAND))
-        s *= 2;
+        mod *= 2;
     if (m->ability == ABILITY_QUICK_FEET && m->status != ST_NONE)
-        s = s * 3 / 2;
-    else if (m->status == ST_PARALYSIS)
-        s /= 4;
-    if (m->ability == ABILITY_UNBURDEN && m->item == 0 && m->turns_out > 0)
-        s *= 2;
+        mod = chain12(mod, 6144);
+    if (m->ability == ABILITY_UNBURDEN && !m->item && (m->vflags & V_UNBURDEN))
+        mod *= 2;
     if (side && side->tailwind)
-        s *= 2;
+        mod *= 2;
     if (m->ability == ABILITY_SLOW_START && m->turns_out < 5)
-        s /= 2;
-    return s;
+        mod /= 2;
+    s = mod12(s, mod);
+    if (m->status == ST_PARALYSIS && m->ability != ABILITY_QUICK_FEET) s /= 4;
+    return s > 10000 ? 10000 : s;
+}
+
+static int weight_hg(const AiView *v, const AiMon *m, int ignore_ability)
+{
+    int weight = m->weight;
+    if (!ignore_ability && m->ability == ABILITY_HEAVY_METAL) weight *= 2;
+    if (!ignore_ability && m->ability == ABILITY_LIGHT_METAL) weight /= 2;
+    if (active_item(v, m) == ITEM_FLOAT_STONE) weight /= 2;
+    return weight ? weight : 1;
 }
 
 static int variable_power(const AiView *v, const AiMon *atk, const AiMon *def, u16 move, int power)
@@ -176,14 +228,31 @@ static int variable_power(const AiView *v, const AiMon *atk, const AiMon *def, u
         int r = d ? a / d : 4;
         return r >= 4 ? 150 : r == 3 ? 120 : r == 2 ? 80 : r == 1 ? 60 : 40;
     }
-    case MOVE_LOW_KICK: case MOVE_GRASS_KNOT: case MOVE_HEAT_CRASH: case MOVE_HEAVY_SLAM:
-        return 60;  /* weight not modelled */
-    case MOVE_RETURN: return 102;
-    case MOVE_FRUSTRATION: return 1;
+    case MOVE_LOW_KICK: case MOVE_GRASS_KNOT: {
+        if (!def->weight) return 60;
+        int w = weight_hg(v, def, mold_breaker(atk));
+        return w < 100 ? 20 : w < 250 ? 40 : w < 500 ? 60 : w < 1000 ? 80 : w < 2000 ? 100 : 120;
+    }
+    case MOVE_HEAT_CRASH: case MOVE_HEAVY_SLAM: {
+        if (!atk->weight || !def->weight) return 60;
+        int ratio = weight_hg(v, atk, 0) / weight_hg(v, def, mold_breaker(atk));
+        return ratio >= 5 ? 120 : ratio < 2 ? 40 : 20 * (ratio + 1);
+    }
+    case MOVE_RETURN: case MOVE_FRUSTRATION: {
+        int friendship = atk->friendship ? atk->friendship - 1 : 255;
+        int p = (move == MOVE_RETURN ? friendship : 255 - friendship) * 2 / 5;
+        return p ? p : 1;
+    }
     case MOVE_MAGNITUDE: return 71;
     case MOVE_PRESENT: return 40;
-    case MOVE_HIDDEN_POWER: return 60;
-    case MOVE_TRUMP_CARD: return 60;
+    case MOVE_HIDDEN_POWER: return atk->hidden_power ? atk->hidden_power : 60;
+    case MOVE_TRUMP_CARD:
+        for (int i = 0; i < 4; ++i) {
+            if (atk->moves[i] != move || !atk->pp[i]) continue;
+            int pp = atk->pp[i] - 1;
+            return !pp ? 200 : pp == 1 ? 80 : pp == 2 ? 60 : pp == 3 ? 50 : 40;
+        }
+        return 40;
     case MOVE_PUNISHMENT: {
         int b = 0, i;
         for (i = 0; i < STAGE_COUNT; i++) if (def->stage[i] > 0) b += def->stage[i];
@@ -199,7 +268,7 @@ static int variable_power(const AiView *v, const AiMon *atk, const AiMon *def, u
     case MOVE_HEX: return def->status != ST_NONE ? power * 2 : power;
     case MOVE_VENOSHOCK: return (def->status == ST_POISON || def->status == ST_TOXIC) ? power * 2 : power;
     case MOVE_BRINE: return def->hp * 2 <= def->maxhp ? power * 2 : power;
-    case MOVE_ACROBATICS: return atk->item == 0 ? power * 2 : power;
+    case MOVE_ACROBATICS: return !atk->item || ai_uses_gem(v, atk, move) ? power * 2 : power;
     case MOVE_WEATHER_BALL: return weather_active(v) ? power * 2 : power;
     case MOVE_SOLARBEAM: {
         int w = weather_active(v);
@@ -217,14 +286,19 @@ static u32 basepower_mod(const AiView *v, const AiMon *atk, const AiMon *def, u1
                          int power, const AiMoveData *md)
 {
     u32 m = 4096;
-    (void)v; (void)def;
+    u16 item = active_item(v, atk);
+    if (item >= ITEM_FLAME_PLATE && item <= ITEM_IRON_PLATE && item_types[item - ITEM_FLAME_PLATE] == type)
+        m = chain12(m, 4915);
+    if (ai_uses_gem(v, atk, move)) m = chain12(m, 6144);
+    if (def->ability == ABILITY_DRY_SKIN && type == TYPE_FIRE && !mold_breaker(atk))
+        m = chain12(m, 5120);
     if (atk->ability == ABILITY_TECHNICIAN && power <= 60) m = chain12(m, 6144);
     if (atk->ability == ABILITY_RECKLESS && md->recoil < 0) m = chain12(m, 4915);
     if (atk->ability == ABILITY_SHEER_FORCE && md->inflict_chance) m = chain12(m, 5325);
     if (atk->ability == ABILITY_SAND_FORCE && weather_active(v) == WEATHER_SAND &&
         (type == TYPE_ROCK || type == TYPE_GROUND || type == TYPE_STEEL))
         m = chain12(m, 5325);
-    switch (atk->item) {
+    switch (item) {
     case ITEM_MUSCLE_BAND: if (md->category == CAT_PHYSICAL) m = chain12(m, 4505); break;
     case ITEM_WISE_GLASSES: if (md->category == CAT_SPECIAL) m = chain12(m, 4505); break;
     case ITEM_SILK_SCARF: if (type == TYPE_NORMAL) m = chain12(m, 4915); break;
@@ -245,7 +319,6 @@ static u32 basepower_mod(const AiView *v, const AiMon *atk, const AiMon *def, u1
     case ITEM_DRAGON_FANG: if (type == TYPE_DRAGON) m = chain12(m, 4915); break;
     case ITEM_BLACKGLASSES: if (type == TYPE_DARK) m = chain12(m, 4915); break;
     }
-    (void)move;
     return m;
 }
 
@@ -254,6 +327,9 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
 {
     const AiMoveData *md = ai_move(move);
     u8 type;
+    const AiMon *source = move == MOVE_FOUL_PLAY ? def : atk;
+    u16 offense_item = active_item(v, atk), defense_item = active_item(v, def);
+    u16 defense_ability = mold_breaker(atk) ? 0 : def->ability;
     int power, physical, a, d, w, eff, hits_min, hits_max;
     u32 base, mod;
     *out_min = *out_max = 0;
@@ -273,7 +349,7 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
         *out_min = *out_max = def->hp > atk->hp ? def->hp - atk->hp : 0; return;
     case MOVE_FINAL_GAMBIT: *out_min = *out_max = atk->hp; return;
     case MOVE_FISSURE: case MOVE_GUILLOTINE: case MOVE_HORN_DRILL: case MOVE_SHEER_COLD:
-        if (def->level > atk->level || def->ability == ABILITY_STURDY) return;
+        if (def->level > atk->level || defense_ability == ABILITY_STURDY) return;
         *out_min = *out_max = def->hp; return;
     case MOVE_COUNTER: case MOVE_MIRROR_COAT: case MOVE_METAL_BURST: case MOVE_BIDE:
         return;  /* reactive: scored elsewhere */
@@ -293,7 +369,7 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
             }
             lo *= hmin;
             hi *= hmax;
-            if ((def->ability == ABILITY_STURDY || def->item == ITEM_FOCUS_SASH) && def->hp == def->maxhp && hmax == 1) {
+            if ((defense_ability == ABILITY_STURDY || defense_item == ITEM_FOCUS_SASH) && def->hp == def->maxhp && hmax == 1) {
                 if (lo >= def->hp) lo = def->hp - 1;
                 if (hi >= def->hp) hi = def->hp - 1;
             }
@@ -306,18 +382,16 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
     }
     type = ai_move_type(v, atk, move);
     power = variable_power(v, atk, def, move, md->power);
-    if (atk->ability == ABILITY_FLASH_FIRE && (atk->vflags & V_FLASH_FIRE) && type == TYPE_FIRE)
-        power = power * 3 / 2;
     power = mod12(power, basepower_mod(v, atk, def, move, type, power, md));
     if (power < 1) power = 1;
 
     physical = md->category == CAT_PHYSICAL;
     /* attack */
-    a = atk->stat[physical ? STAT_ATK : STAT_SPA];
+    a = source->stat[physical ? STAT_ATK : STAT_SPA];
     {
-        int st = atk->stage[physical ? STAGE_ATK : STAGE_SPA];
+        int st = source->stage[physical ? STAGE_ATK : STAGE_SPA];
         if (crit && st < 0) st = 0;
-        if (def->ability == ABILITY_UNAWARE) st = 0;
+        if (defense_ability == ABILITY_UNAWARE) st = 0;
         a = stage_apply(a, st);
     }
     mod = 4096;
@@ -325,10 +399,11 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
         if (atk->ability == ABILITY_HUGE_POWER || atk->ability == ABILITY_PURE_POWER) mod = chain12(mod, 8192);
         if (atk->ability == ABILITY_HUSTLE) mod = chain12(mod, 6144);
         if (atk->ability == ABILITY_GUTS && atk->status != ST_NONE) mod = chain12(mod, 6144);
-        if (atk->item == ITEM_CHOICE_BAND) mod = chain12(mod, 6144);
+        if (atk->ability == ABILITY_SLOW_START && atk->turns_out < 5) mod = chain12(mod, 2048);
+        if (offense_item == ITEM_CHOICE_BAND) mod = chain12(mod, 6144);
     } else {
         if (atk->ability == ABILITY_SOLAR_POWER && weather_active(v) == WEATHER_SUN) mod = chain12(mod, 6144);
-        if (atk->item == ITEM_CHOICE_SPECS) mod = chain12(mod, 6144);
+        if (offense_item == ITEM_CHOICE_SPECS) mod = chain12(mod, 6144);
     }
     if (atk->hp * 3 <= atk->maxhp &&
         ((atk->ability == ABILITY_OVERGROW && type == TYPE_GRASS) ||
@@ -337,22 +412,25 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
          (atk->ability == ABILITY_SWARM && type == TYPE_BUG)))
         mod = chain12(mod, 6144);
     if (atk->ability == ABILITY_DEFEATIST && atk->hp * 2 <= atk->maxhp) mod = chain12(mod, 2048);
-    if (def->ability == ABILITY_THICK_FAT && (type == TYPE_FIRE || type == TYPE_ICE)) mod = chain12(mod, 2048);
+    if (atk->ability == ABILITY_FLASH_FIRE && (atk->vflags & V_FLASH_FIRE) && type == TYPE_FIRE)
+        mod = chain12(mod, 6144);
+    if (defense_ability == ABILITY_THICK_FAT && (type == TYPE_FIRE || type == TYPE_ICE)) mod = chain12(mod, 2048);
     a = mod12(a, mod);
     if (a < 1) a = 1;
 
     /* defense */
-    d = def->stat[physical ? STAT_DEF : STAT_SPD];
+    int use_def = physical || move == MOVE_PSYSHOCK || move == MOVE_PSYSTRIKE || move == MOVE_SECRET_SWORD;
+    d = def->stat[use_def ? STAT_DEF : STAT_SPD];
     {
-        int st = def->stage[physical ? STAGE_DEF : STAGE_SPD];
+        int st = def->stage[use_def ? STAGE_DEF : STAGE_SPD];
         if (crit && st > 0) st = 0;
-        if (atk->ability == ABILITY_UNAWARE) st = 0;
+        if (atk->ability == ABILITY_UNAWARE || move == MOVE_CHIP_AWAY || move == MOVE_SACRED_SWORD) st = 0;
         d = stage_apply(d, st);
     }
     mod = 4096;
-    if (def->item == ITEM_EVIOLITE) mod = chain12(mod, 6144);
-    if (physical && def->ability == ABILITY_MARVEL_SCALE && def->status != ST_NONE) mod = chain12(mod, 6144);
-    if (!physical && weather_active(v) == WEATHER_SAND && has_type(def, TYPE_ROCK)) mod = chain12(mod, 6144);
+    if (defense_item == ITEM_EVIOLITE) mod = chain12(mod, 6144);
+    if (use_def && defense_ability == ABILITY_MARVEL_SCALE && def->status != ST_NONE) mod = chain12(mod, 6144);
+    if (!use_def && weather_active(v) == WEATHER_SAND && has_type(def, TYPE_ROCK)) mod = chain12(mod, 6144);
     d = mod12(d, mod);
     if (d < 1) d = 1;
 
@@ -375,8 +453,7 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
             u32 x = r[k];
             if (has_type(atk, type))
                 x = mod12(x, atk->ability == ABILITY_ADAPTABILITY ? 8192 : 6144);
-            eff = ai_type_mult16(type, def);
-            if (atk->ability == ABILITY_SCRAPPY && eff == 0) eff = 16;
+            eff = move_mult16(v, atk, def, type);
             x = x * eff / 16;
             if (atk->ability == ABILITY_TINTED_LENS && eff < 16) x *= 2;
             if (physical && atk->status == ST_BURN && atk->ability != ABILITY_GUTS)
@@ -384,13 +461,13 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
             mod = 4096;
             if (!crit && def_side) {
                 if ((physical && def_side->reflect) || (!physical && def_side->light_screen))
-                    mod = chain12(mod, 2048);
+                    mod = chain12(mod, (v->ally.present || v->foe2.present) ? 2732 : 2048);
             }
-            if (def->ability == ABILITY_MULTISCALE && def->hp == def->maxhp) mod = chain12(mod, 2048);
-            if ((def->ability == ABILITY_FILTER || def->ability == ABILITY_SOLID_ROCK) && eff > 16)
+            if (defense_ability == ABILITY_MULTISCALE && def->hp == def->maxhp) mod = chain12(mod, 2048);
+            if ((defense_ability == ABILITY_FILTER || defense_ability == ABILITY_SOLID_ROCK) && eff > 16)
                 mod = chain12(mod, 3072);
-            if (atk->item == ITEM_EXPERT_BELT && eff > 16) mod = chain12(mod, 4915);
-            if (atk->item == ITEM_LIFE_ORB) mod = chain12(mod, 5324);
+            if (offense_item == ITEM_EXPERT_BELT && eff > 16) mod = chain12(mod, 4915);
+            if (offense_item == ITEM_LIFE_ORB) mod = chain12(mod, 5324);
             x = mod12(x, mod);
             if (x < 1 && eff) x = 1;
             r[k] = x;
@@ -404,11 +481,8 @@ void ai_damage_range(const AiView *v, const AiMon *atk, const AiMon *def, const 
         }
         r[0] *= hits_min;
         r[1] *= hits_max;
-        if (def->ability == ABILITY_STURDY && def->hp == def->maxhp && hits_max == 1) {
-            if (r[0] >= def->hp) r[0] = def->hp - 1;
-            if (r[1] >= def->hp) r[1] = def->hp - 1;
-        }
-        if (def->item == ITEM_FOCUS_SASH && def->hp == def->maxhp && hits_max == 1) {
+        if ((defense_ability == ABILITY_STURDY || defense_item == ITEM_FOCUS_SASH) &&
+            def->hp == def->maxhp && hits_max == 1) {
             if (r[0] >= def->hp) r[0] = def->hp - 1;
             if (r[1] >= def->hp) r[1] = def->hp - 1;
         }
@@ -422,25 +496,28 @@ int ai_acc_pct(const AiView *v, const AiMon *atk, const AiMon *def, u16 move)
 {
     const AiMoveData *md = ai_move(move);
     int acc = md->accuracy;
+    int w = weather_active(v);
+    u16 item = active_item(v, def);
     int st;
     if (acc > 100 || atk->ability == ABILITY_NO_GUARD || def->ability == ABILITY_NO_GUARD)
         return 100;
-    if ((move == MOVE_THUNDER || move == MOVE_HURRICANE) && v->weather == WEATHER_RAIN)
+    if ((move == MOVE_THUNDER || move == MOVE_HURRICANE) && w == WEATHER_RAIN)
         return 100;
-    if (move == MOVE_BLIZZARD && v->weather == WEATHER_HAIL)
+    if (move == MOVE_BLIZZARD && w == WEATHER_HAIL)
         return 100;
-    if ((move == MOVE_THUNDER || move == MOVE_HURRICANE) && v->weather == WEATHER_SUN)
+    if ((move == MOVE_THUNDER || move == MOVE_HURRICANE) && w == WEATHER_SUN)
         acc = 50;
     if (atk->ability == ABILITY_COMPOUNDEYES) acc = acc * 13 / 10;
     if (atk->ability == ABILITY_HUSTLE && md->category == CAT_PHYSICAL) acc = acc * 8 / 10;
     st = atk->stage[STAGE_ACC] - def->stage[STAGE_EVA];
-    if (atk->ability == ABILITY_KEEN_EYE && def->stage[STAGE_EVA] > 0) st = atk->stage[STAGE_ACC];
+    if (move == MOVE_CHIP_AWAY || move == MOVE_SACRED_SWORD || atk->ability == ABILITY_UNAWARE)
+        st = atk->stage[STAGE_ACC];
     if (st > 6) st = 6;
     if (st < -6) st = -6;
     acc = st >= 0 ? acc * (3 + st) / 3 : acc * 3 / (3 - st);
-    if (def->item == ITEM_BRIGHTPOWDER || def->item == ITEM_LAX_INCENSE) acc = acc * 9 / 10;
-    if (v->weather == WEATHER_SAND && def->ability == ABILITY_SAND_VEIL) acc = acc * 8 / 10;
-    if (v->weather == WEATHER_HAIL && def->ability == ABILITY_SNOW_CLOAK) acc = acc * 8 / 10;
+    if (item == ITEM_BRIGHTPOWDER || item == ITEM_LAX_INCENSE) acc = acc * 9 / 10;
+    if (w == WEATHER_SAND && def->ability == ABILITY_SAND_VEIL && !mold_breaker(atk)) acc = acc * 8 / 10;
+    if (w == WEATHER_HAIL && def->ability == ABILITY_SNOW_CLOAK && !mold_breaker(atk)) acc = acc * 8 / 10;
     if (v->gravity) acc = acc * 5 / 3;
     return acc > 100 ? 100 : acc;
 }

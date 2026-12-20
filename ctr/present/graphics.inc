@@ -212,6 +212,8 @@ static void graphics_poll(CtrInput *in)
         difficulty.open=true;
         difficulty.failed=false;
         difficulty.row=ctr_difficulty;
+        difficulty.share=ctr_party_exp;
+        difficulty.qol=false;
         graphics_event("difficulty menu",1);
     }
     /* Never pass the closing B/X or a held touch to the game. A different

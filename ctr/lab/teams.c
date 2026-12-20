@@ -12,6 +12,16 @@ typedef struct {
     uint16_t move_set, items[4];
 } LabBand;
 
+typedef struct {
+    uint32_t weak, resist, immune;
+    uint8_t attack, special, speed, bulk, weather;
+} LabProfile;
+
+typedef struct {
+    uint8_t type, category, power, target, weather, support;
+    char name[13];
+} LabMove;
+
 #include "ctr_lab_data.h"
 
 const char *lab_name(unsigned sp)
@@ -142,4 +152,118 @@ int lab_resolve(LabMon out[6], const LabSide *side, unsigned pool,
         build_mon(&out[i], species[i], side, seed);
     }
     return (int)size;
+}
+
+/* Evaluate the actual four moves and the combined defensive type chart
+ * of a team. Avoid ranking a species for coverage it didn't roll. */
+static int team_score(const LabMon *team, int n, int doubles, unsigned weather, unsigned room)
+{
+    enum { ROCK=5, STEEL=8, FIRE=9, WATER=10, GROUND=4, ICE=14 };
+    enum { RAIN=1, SUN=2, SAND=3, HAIL=4, TRICK_ROOM=1 };
+    unsigned climate = weather ? 1u << (weather - 1) : 0;
+    uint32_t types=0, weak=0, resist=0, coverage=0;
+    int score=0, physical=0, special=0, bulky=0, support=0, fast=0;
+    for (int i=0; i<n; ++i) {
+        const LabMon *m=&team[i];
+        const LabProfile *p=&lab_profiles[m->species];
+        const uint8_t *t=lab_catalog[m->species].type;
+        uint32_t own=(1u << t[0]) | (1u << t[1]);
+        score -= 7 * __builtin_popcount(types & own);
+        score -= 5 * __builtin_popcount(weak & p->weak);
+        types |= own;
+        weak |= p->weak;
+        resist |= p->resist;
+
+        int power[3]={0}, utility=0, partner=0, benefits=0;
+        uint32_t attacks=0;
+        for (int j=0; j<4 && m->moves[j]; ++j) {
+            const LabMove *move=&lab_moves[m->moves[j]];
+            if (move->support==1) utility=1;
+            if (move->support==2) partner=1;
+            if (!move->category || move->category>2 || !move->power) continue;
+            uint32_t bit=1u << move->type;
+            attacks |= bit;
+            coverage |= lab_coverage[move->type];
+            if (move->power>power[move->category]) power[move->category]=move->power;
+            benefits |= move->weather;
+            if (doubles && i<2) {
+                if (move->target==5) score+=4; /* Both foes. */
+                if (move->target==4) {
+                    /* Earthquake beside Flying or Levitate is safe. */
+                    const LabProfile *ally=&lab_profiles[team[i^1].species];
+                    score += (ally->immune & bit) ? 12 : (ally->weak & bit) ? -15 : -6;
+                }
+            }
+        }
+        if (!attacks) score-=45;
+        else {
+            if (attacks & own) score+=5;
+            if (power[1]*p->attack >= power[2]*p->special) physical=1;
+            else special=1;
+        }
+        bulky |= p->bulk>=85;
+        fast |= p->speed>=90;
+        support |= utility || (doubles && partner);
+        if (partner) score += doubles ? (i<2 ? 8 : 3) : -8;
+
+        /* Reward immediate users of the selected field, especially leads.
+         * A species with a possible weather ability gets a smaller bonus. */
+        int field=(p->weather & climate) ? 6 : 0;
+        if (benefits & climate) field+=12;
+        if (weather==RAIN || weather==SUN) {
+            if (attacks & (1u << (weather==RAIN ? WATER : FIRE))) field+=16;
+            if (attacks & (1u << (weather==RAIN ? FIRE : WATER))) field-=9;
+        } else if (weather==SAND) {
+            if (own & ((1u << GROUND) | (1u << STEEL) | (1u << ROCK))) field+=12;
+            if (own & (1u << ROCK)) field+=5;
+        } else if (weather==HAIL && (own & (1u << ICE))) field+=16;
+        if (room==TRICK_ROOM) field+=(80-(int)p->speed)/3;
+        score += field + (i<=!!doubles ? field/2 : 0);
+    }
+    score += 3 * __builtin_popcount(coverage);
+    score -= 4 * __builtin_popcount(weak & ~resist);
+    if (physical && special) score+=14;
+    if (bulky) score+=7;
+    if (support) score+=6;
+    if (fast && room!=TRICK_ROOM) score+=6;
+    return score;
+}
+
+/* The guest replays the host's roll, including on older versions. Choose
+ * between seeds instead of editing a recipe after the peer would build it.
+ * Use a bounded number of candidates and ordinary integer arithmetic. */
+uint32_t lab_team_seed(const LabSide sides[2], unsigned pool, int doubles,
+                       unsigned weather, unsigned room, uint32_t seed)
+{
+    if (weather>4 || room>3) return seed;
+    int random[2]={0};
+    for (int s=0; s<2; ++s) {
+        const LabSide *side=&sides[s];
+        if (side->mode==2) continue; /* My Party always uses the save. */
+        if (side->size>6) return seed;
+        random[s]=!side->mode || (doubles && side->size==1);
+        for (unsigned i=0; i<side->size; ++i)
+            if (!side->picks[i]) random[s]=1;
+    }
+    if (!random[0] && !random[1]) return seed;
+    uint32_t best=seed;
+    int high=0;
+    for (unsigned trial=0; trial<32; ++trial) {
+        uint32_t cursor=seed;
+        int value[2]={0};
+        for (int s=0; s<2; ++s) {
+            if (sides[s].mode==2) continue;
+            LabMon team[6];
+            int n=lab_resolve(team,&sides[s],pool,doubles,&cursor);
+            if (!n) return seed;
+            if (random[s]) value[s]=team_score(team,n,doubles,weather,room)*6/n;
+        }
+        /* Give extra weight to the weaker roll when both teams are random.
+         * Neither team's score uses the opposing roster or its weaknesses. */
+        int score=value[0]+value[1];
+        if (random[0] && random[1]) score+=value[0]<value[1] ? value[0] : value[1];
+        if (!trial || score>high) { high=score; best=seed; }
+        seed+=0x9e3779b9u;
+    }
+    return best;
 }

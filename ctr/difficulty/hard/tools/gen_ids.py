@@ -46,3 +46,23 @@ def generate(rom, dest):
     rows.append('const int g_host_move_count = %d;' % len(g.moves))
     with open(dest / 'movedata.c', 'w', encoding='utf-8') as fh:
         fh.write('\n'.join(rows) + '\n')
+    # Only species-level public knowledge. Suggest a plausible attack of each
+    # type for each level band, without consulting the actual opponent's set.
+    rows = ['static const PublicSpecies public_species[] = {']
+    for s in g.species:
+        attacks = []
+        for level in (5, 10, 20, 35, 50, 75, 100):
+            known = [g.moves[i] for i in g.level_moves(s.idx, level)
+                     if 0 < i < len(g.moves) and g.moves[i].damaging] if s.idx < len(g.learnsets) else []
+            def rating(m):
+                stat = s.atk if m.category == 1 else s.spa
+                return min(m.power, 95) * (m.accuracy or 100) * stat
+            for t in (s.type1, s.type2):
+                pool = [m for m in known if m.type == t] or known
+                attacks.append(max(pool, key=rating).idx if pool else 0)
+        rows.append('  {{%d,%d,%d,%d,%d,%d},{%d,%d},%d,%d,%d,{%s}},' % (
+            s.hp, s.atk, s.df, s.spa, s.spd, s.spe, s.type1, s.type2,
+            s.form_stats_idx, s.form_count, int.from_bytes(s.raw[0x26:0x28], 'little'),
+            ','.join(map(str, attacks))))
+    rows.append('};')
+    (dest / 'expectations.inc').write_text('\n'.join(rows) + '\n')

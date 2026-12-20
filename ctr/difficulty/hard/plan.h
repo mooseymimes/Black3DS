@@ -39,4 +39,9 @@ typedef struct {
 } AiRace;
 void ai_plan_race_now(const AiView *v, AiRace *r);
 
+/* Fill the damage forecast for a committed human ally's move. */
+void ai_partner_plan(const AiView *v, AiPlan *plan);
+/* Net end-of-turn HP lost (negative for healing). */
+int ai_plan_residual(const AiView *v, const AiMon *m, int turn);
+
 #endif

@@ -135,19 +135,27 @@ static void difficulty_page(void)
     label(174,8,"NOW",1,SILVER);
     label(198,8,names[ctr_difficulty],1,SKY);
     for (unsigned i=0; i<DIFFICULTIES; ++i) {
-        int y=DIFFICULTY_TOP+(int)i*DIFFICULTY_STEP, cy=y+12;
+        int y=DIFFICULTY_TOP+(int)i*DIFFICULTY_STEP, cy=y+9;
         bool focus=i==difficulty.row;
         u32 active=focus ? SKY : PAPER;
-        bevel(6,y+2,244,24,4,RGB8(155,165,175));
-        bevel(6,y,244,24,4,INK);
-        bevel(8,y+2,240,20,3,focus ? SKY : RGB8(64,68,75));
-        bevel(101,y+3,146,18,3,INK);
+        bevel(6,y+1,244,19,4,RGB8(155,165,175));
+        bevel(6,y,244,19,4,INK);
+        bevel(8,y+2,240,15,3,focus ? (difficulty.qol ? SILVER : SKY) : RGB8(64,68,75));
+        bevel(101,y+3,146,13,3,INK);
         level_bars(14,cy-6,i,focus ? INK : SKY,focus ? RGB8(78,182,200) : RGB8(118,129,140));
         label(40,cy-3,names[i],1,focus ? INK : PAPER);
         label(174-3*(int)strlen(details[i]),cy-3,details[i],1,active);
     }
-    const char *help=difficulty.failed ? "SAVE FAILED. CHECK YOUR SD CARD." : hints[difficulty.row];
-    label(128-3*(int)strlen(help),149,help,1,difficulty.failed ? RGB8(162,34,29) : INK);
+    label(10,114,"QUALITY OF LIFE",1,INK);
+    box(105,117,143,1,RGB8(116,126,137));
+    bevel(6,EXP_TOP,244,20,4,INK);
+    bevel(8,EXP_TOP+2,240,16,3,difficulty.qol ? SKY : RGB8(64,68,75));
+    label(15,EXP_TOP+7,"Y  PARTY EXP SHARE",1,difficulty.qol ? INK : PAPER);
+    bevel(174,EXP_TOP+3,72,14,3,INK);
+    label(201,EXP_TOP+7,difficulty.share ? "ON" : "OFF",1,difficulty.share ? SKY : SILVER);
+    const char *help=difficulty.failed ? "SAVE FAILED. CHECK YOUR SD CARD." :
+        difficulty.qol ? "LEFT/RIGHT   FOUGHT 100%   BENCH 50%" : hints[difficulty.row];
+    label(128-3*(int)strlen(help),154,help,1,difficulty.failed ? RGB8(162,34,29) : INK);
     bevel(6,170,99,19,3,RGB8(49,55,67));
     cap(27,"A"); label(48,176,"APPLY",1,SKY);
     bevel(112,170,99,19,3,RGB8(49,55,67));
@@ -255,7 +263,8 @@ static const u8 *graphics_lower(const u8 *src)
     if (!page.idle) return src;
     if (difficulty.open) {
         /* Graphics rows use only the low 27 bits of the cache key. */
-        unsigned state=0x80000000u | (difficulty.failed ? 16u : 0u) | (ctr_difficulty<<2) | difficulty.row;
+        unsigned state=0x80000000u | (difficulty.failed ? 16u : 0u) | (difficulty.qol<<5)
+            | (difficulty.share<<6) | (ctr_difficulty<<2) | difficulty.row;
         if (last!=state) difficulty_page();
         last=state;
     } else if (page.open) {

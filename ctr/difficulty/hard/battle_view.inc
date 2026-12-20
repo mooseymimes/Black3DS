@@ -1,10 +1,39 @@
+#include "ov093/btl_event.h"
+
 /* Gen 5 condition ids (WAZASICK); see re/battle_api.md 2.5 */
 enum { COND_CONFUSION = 6, COND_INFATUATION = 7, COND_BIND = 8, COND_CURSE = 10, COND_TAUNT = 11,
        COND_TORMENT = 12, COND_DISABLE = 13, COND_YAWN = 14, COND_HEAL_BLOCK = 15,
        COND_LEECH_SEED = 18, COND_EMBARGO = 19, COND_PERISH = 20, COND_INGRAIN = 21,
-       COND_BLOCK = 22, COND_ENCORE = 23, COND_MOVE_LOCK = 25, COND_CHARGE = 26, COND_CHOICE = 27 };
+       COND_BLOCK = 22, COND_ENCORE = 23, COND_MOVE_LOCK = 25, COND_CHARGE = 26, COND_CHOICE = 27,
+       COND_AQUA_RING = 35 };
+enum { FLAG_HAS_ACTED = 0, FLAG_FOCUS_ENERGY = 9, FLAG_RECHARGE = 12, FLAG_FLASH_FIRE = 13,
+       COUNTER_PROTECT = 3, FACTOR_ABILITY = 4 };
 
 static ServerFlow *s_sf;
+
+/* Read the live handler's counters without dispatching events or consuming RNG.
+ * The Slow Start handler counts completed actions, excluding the switch itself.
+ * Unburden's latch distinguishes losing an item from starting without one. */
+static void fill_turn_state(AiMon *a, BattleMon *m)
+{
+    u32 turns = BTL_POKEPARAM_GetTurnCount(m);
+    if (a->ability == ABILITY_SLOW_START || a->ability == ABILITY_UNBURDEN) {
+        struct BtlEventFactor *f = BTL_EVENT_FindFactor(FACTOR_ABILITY, a->poke_id);
+        if (f && BTL_EVENT_GetFactorKey(f) != a->ability) f = 0;
+        if (a->ability == ABILITY_SLOW_START)
+            turns = f ? BTL_EVENT_GetFactorWork(f, 1) : 0;
+        else if (f && !a->item && BTL_EVENT_GetFactorWork(f, 0) == 1)
+            a->vflags |= V_UNBURDEN;
+    }
+    a->turns_out = turns > 255 ? 255 : turns;
+    if (!BTL_POKEPARAM_TestContFlag(m, FLAG_HAS_ACTED)) a->vflags |= V_FIRST_TURN;
+    if (BTL_POKEPARAM_TestContFlag(m, FLAG_FOCUS_ENERGY)) a->vflags |= V_FOCUS_ENERGY;
+    if (BTL_POKEPARAM_TestContFlag(m, FLAG_FLASH_FIRE)) a->vflags |= V_FLASH_FIRE;
+    if (BTL_POKEPARAM_GetCounter(m, COUNTER_PROTECT)) a->vflags |= V_PROTECTED;
+    if (Mon_HasCondition(m, COND_AQUA_RING)) a->vflags |= V_AQUA_RING;
+    if (Mon_HasCondition(m, COND_MOVE_LOCK) || Mon_HasCondition(m, COND_CHARGE) ||
+        BTL_POKEPARAM_TestContFlag(m, FLAG_RECHARGE)) a->vflags |= V_CHARGING;
+}
 
 static void fill_mon(AiMon *a, BattleMon *m)
 {
@@ -19,13 +48,9 @@ static void fill_mon(AiMon *a, BattleMon *m)
     if (a->types[1] > 16) a->types[1] = a->types[0];
     a->ability = Mon_Get(m, 0x11);
     a->item = Mon_GetHeldItem(m);
+    a->weight = BTL_POKEPARAM_GetWeight(m);
     a->hp = Mon_Get(m, 0x0D);
     a->maxhp = Mon_Get(m, 0x0E);
-    a->stat[STAT_ATK] = Mon_GetRealStat(m, 8);
-    a->stat[STAT_DEF] = Mon_GetRealStat(m, 9);
-    a->stat[STAT_SPA] = Mon_GetRealStat(m, 10);
-    a->stat[STAT_SPD] = Mon_GetRealStat(m, 11);
-    a->stat[STAT_SPE] = Mon_GetRealStat(m, 12);
     for (i = 0; i < STAGE_COUNT; i++)
         a->stage[i] = (s8)(Mon_Get(m, 1 + i) - 6);
     st = Mon_GetStatus(m);
@@ -34,15 +59,6 @@ static void fill_mon(AiMon *a, BattleMon *m)
     if (a->status == ST_POISON && Mon_GetCondCounter(m, 5) > 0) {
         a->status = ST_TOXIC;
         a->status_turns = Mon_GetCondCounter(m, 5);
-    }
-    for (i = 0; i < 4; i++) {
-        if (i < Mon_GetMoveCount(m)) {
-            a->moves[i] = Mon_GetMove(m, i);
-            a->pp[i] = Mon_GetMovePP(m, i);
-        } else {
-            a->moves[i] = 0;
-            a->pp[i] = 0;
-        }
     }
     a->vflags = 0;
     if (Mon_HasCondition(m, COND_CONFUSION)) a->vflags |= V_CONFUSED;
@@ -66,19 +82,43 @@ static void fill_mon(AiMon *a, BattleMon *m)
         a->vflags |= V_ENCORE;
         a->locked_move = CondData_GetParam(Mon_GetCondData(m, COND_ENCORE));
     }
-    if (Mon_HasCondition(m, COND_CHOICE)) {
-        a->vflags |= V_CHOICE_LOCKED;
-        a->locked_move = CondData_GetParam(Mon_GetCondData(m, COND_CHOICE));
-    }
     if (Mon_HasCondition(m, COND_DISABLE)) {
         a->vflags |= V_DISABLED;
         a->disabled_move = CondData_GetParam(Mon_GetCondData(m, COND_DISABLE));
     }
     a->last_move = Mon_GetPrevMove(m);
-    if (!a->last_move) a->vflags |= V_FIRST_TURN;
-    if ((a->last_move == MOVE_PROTECT || a->last_move == MOVE_DETECT) && Mon_GetConsecutive(m))
-        a->vflags |= V_PROTECTED;
     a->poke_id = Mon_GetPokeID(m);
+    fill_turn_state(a, m);
+}
+
+/* Never query opposing Pokémon's IVs or friendship. These extra lookups
+ * are useful only for members of our own team with the corresponding move. */
+static void fill_friend(AiMon *a, BattleMon *m)
+{
+    fill_mon(a, m);
+    if (!m) return;
+    for (int i = 0; i < STAT_COUNT; ++i) a->stat[i] = Mon_GetRealStat(m, 8+i);
+    if (Mon_HasCondition(m, COND_CHOICE)) {
+        a->vflags |= V_CHOICE_LOCKED;
+        a->locked_move = CondData_GetParam(Mon_GetCondData(m, COND_CHOICE));
+    }
+    int count = Mon_GetMoveCount(m);
+    for (int i = 0; i < 4; ++i) {
+        a->moves[i] = i < count ? Mon_GetMove(m, i) : 0;
+        a->pp[i] = i < count ? Mon_GetMovePP(m, i) : 0;
+    }
+    for (int i = 0; i < 4; ++i) {
+        u16 move = a->moves[i];
+        if (move != MOVE_HIDDEN_POWER && move != MOVE_RETURN && move != MOVE_FRUSTRATION) continue;
+        struct PokemonParam *p = BTL_POKEPARAM_GetMon(m);
+        if (!p) return;
+        if (move == MOVE_HIDDEN_POWER) {
+            a->hidden_type = POKE_TOOL_GetHiddenPowerType(p);
+            a->hidden_power = POKE_TOOL_GetHiddenPowerPower(p);
+        } else {
+            a->friendship = 1 + POKE_TOOL_GetPartyValue(p, 9, 0);
+        }
+    }
 }
 
 static u32 side_layers(u8 side, u8 effect)
@@ -124,7 +164,7 @@ static int build_view(AiView *v, Client *cl, BattleMon *me, BattleMon *foe)
     v->foe.active = 1;
     foepos = Main_PokeIDToPos(mm, pc, v->foe.poke_id);
     if (me) {
-        fill_mon(&v->self, me);
+        fill_friend(&v->self, me);
         mypos = Main_PokeIDToPos(mm, pc, v->self.poke_id);
         v->self.active = 1;
     } else {
@@ -138,7 +178,7 @@ static int build_view(AiView *v, Client *cl, BattleMon *me, BattleMon *foe)
     for (i = 0; i < n; i++) {
         BattleMon *m = Party_GetMember(party, i);
         if (!m) continue;
-        fill_mon(&v->party[i], m);
+        fill_friend(&v->party[i], m);
         if (!Mon_CanBattle(m)) v->party[i].present = 0;
         if (m == me) v->self_slot = i;
     }
@@ -151,6 +191,7 @@ static int build_view(AiView *v, Client *cl, BattleMon *me, BattleMon *foe)
     }
     v->trick_room = Field_CheckEffect(1) != 0;
     v->gravity = Field_CheckEffect(2) != 0;
+    v->magic_room = Field_CheckEffect(7) != 0;
     v->turn = SF_GetTurnCount(s_sf);
     v->rng = MtRand();
     v->recent_switch = s_have_switched[CL_ID(cl) & 3] && v->turn <= s_last_switch_turn[CL_ID(cl) & 3] + 1;

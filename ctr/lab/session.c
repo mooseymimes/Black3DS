@@ -225,6 +225,19 @@ static int resolve(unsigned side, LabSide s)
     return 1;
 }
 
+static int roll_teams(LabSide other)
+{
+    /* Rank Quick teams at the shared advertised level, then apply the
+     * CPU level preference in solo play. A given Quick roll always gives
+     * the player the same roster on a host or a single console. */
+    const LabSide sides[2]={net.mine,S.quick ? quick_side() : other};
+    net.roll=net.rng=lab_team_seed(sides,S.rules.pool,S.rules.format!=0,
+                                   S.rules.weather,S.rules.room,net.roll);
+    if (!resolve(0,net.mine) || !resolve(1,other)) return 0;
+    lab_match.seed=net.rng;
+    return 1;
+}
+
 static Start pack_start(LabSide host)
 {
     Start start={.roll=dword(net.roll),.seed=dword(lab_match.seed),.host=pack_side(host)};
@@ -280,19 +293,17 @@ void lab_begin(unsigned mode,const LabRules *rules,const LabSide sides[2],
         set_rules(r);
         net.roll=net.rng;
         net.mine=quick ? quick_side() : sides[0];
-        if (!resolve(0,net.mine)) return;
         if (!lab_match.local) {
             LabSide other=sides[1];
             if (quick) {
                 other=quick_side();
-                other.size=1+lab_random(&net.rng,6);
                 other.level=sides[1].level;
             }
-            if (!resolve(1,other)) return;
-            lab_match.seed=net.rng;
+            if (!roll_teams(other)) return;
             S.phase=LS_LAUNCH;
             return;
         }
+        if (!resolve(0,net.mine)) return; /* Validate before advertising. */
     }
     S.phase=LS_SEARCH;
     lab_link_start(!lab_match.guest);
@@ -383,8 +394,7 @@ static void receive(const Packet *p, unsigned n)
         if (!lab_match.guest && !net.starting && p->type==TEAM && n==1+sizeof(Side)) {
             LabSide visitor;
             if (!unpack_side(&visitor,&p->body.side)) { fail("INVALID VISITING TEAM"); return; }
-            if (!resolve(1,visitor)) return;
-            lab_match.seed=net.rng;
+            if (!roll_teams(visitor)) return;
             net.starting=1;
             return;
         }
