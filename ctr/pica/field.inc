@@ -30,6 +30,7 @@ static struct {
 } combat;
 
 #include "../present/gx/objects.inc"
+#include "backdrop.inc"
 
 static void field_close(void)
 {
@@ -38,12 +39,14 @@ static void field_close(void)
     release_surface(&combat.sprites);
     release_surface(&combat.back);
     release_surface(&field.image);
+    art_release();
 }
 
 /* Convert each changed OBJ plane once. Paletted DS sprites already have
  * a resolved mask and priority, independent of both camera views. */
 static int battle_upload(const PicaBattle *b)
 {
+    if (b->art && !art_upload(b->art)) return 0;
     for (unsigned i=0;i<3;++i) {
         combat.planes[i]=NULL;
         if (!(b->enabled&(1u<<i))) continue;
@@ -220,6 +223,10 @@ static void field_layers(unsigned y,unsigned bg,C3D_Tex *hud,C3D_Tex *rear,unsig
         C3D_DrawArrays(GPU_TRIANGLES,0,6);
         env=C3D_GetTexEnv(0);
     }
+    if (battle && battle->art) {
+        art_draw();
+        env=C3D_GetTexEnv(0);
+    }
     C3D_TexEnvColor(env,bg);
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE_MINUS_DST_ALPHA,
                    GPU_DST_ALPHA,GPU_ONE,GPU_ZERO);
@@ -313,6 +320,9 @@ int pica_direct(unsigned used,unsigned views,unsigned backdrop,
         pica_prepare_textures();
     }
     if (!C3D_FrameBegin(0)) return 0;
+    /* Effects last a few seconds. Give the memory back well after the
+     * last frame that could sample it. */
+    if (art.valid && !(battle && battle->art) && ++art.idle>600) art_release();
     C3D_RenderTarget *rt=field.image.rt;
     /* Latch dimensions with this frame so a menu change cannot alter a
      * queued LCD copy. Two full 240-line eyes fit without reallocating. */

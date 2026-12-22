@@ -132,14 +132,20 @@ static int ctr_field_image(u32 id, const BwOverlayDesc *d)
     return 0;
 }
 
-static void ctr_prepare_retry(unsigned error)
+/* Copies that only save reading time. Game thread only. */
+void ctr_free_idle_caches(void)
 {
     ctr_release_idle_archives();
+    ctr_menu_image_release();
+    if (CTR_BROOK_ACTIVE) ctr_release_field_images();
+}
+
+static void ctr_prepare_retry(unsigned error)
+{
     if (error == ENOMEM) {
-        ctr_menu_image_release();
-        if (CTR_BROOK_ACTIVE) ctr_release_field_images();
+        ctr_free_idle_caches();
         ctr_release_decoded_textures();
-    }
+    } else ctr_release_idle_archives();
 }
 
 int ctr_copy_overlay(u32 id, u32 offset, u32 size, u8 *dst)

@@ -23,6 +23,7 @@ There is no ready-to-play download. The releases here contain source code only, 
 - Three extra difficulty levels with a new battle AI
 - Battle Lab, for practice battles against the CPU or another player nearby
 - Optional party-wide EXP, auto-run and instant text
+- An optional stat editor in the summary screen, for EVs, IVs, nature and ability
 
 ## How well it runs
 
@@ -107,6 +108,13 @@ All of these start off, and they apply to all three save files.
 | Auto-Run | You run by default. Hold B to walk |
 | Instant Text | Text appears at once. You still press A for the next page |
 | Smooth Battles | On an Old 3DS, drops a slow battle to a steady 30 fps until it gets lighter |
+| Summary Editor | Adds a tab to the summary screen for changing stats. See below |
+
+### Summary editor
+
+Open a summary, pick the tab with the sliders and use the stylus. You can set EVs (up to 255 each and 510 in total), IVs, nature and ability. Only abilities the species can have are offered. It works for your party and your boxes, but not for eggs.
+
+Nothing changes until you press **Apply**, and nothing is permanent until you save in the game. Leaving the tab without Apply drops your changes. Back up your save first. An unusual ability can change back on evolution.
 
 ### Option files
 
@@ -144,6 +152,9 @@ The tests run on Linux or WSL with GCC and Python. They don't need the game, but
 ```bash
 # Menus, battles, scenery and sound
 python3 -B ctr/system/turnfix/test.py
+python3 -B ctr/system/naturefix/test.py
+python3 -B ctr/system/heapretry/test.py
+python3 -B ctr/system/texcache/test.py
 python3 -B ctr/system/lcdfast/test_native.py
 python3 -B ctr/system/lcdfast/test_regions.py
 python3 -B ctr/system/fifo/test_joint.py
@@ -151,7 +162,11 @@ python3 -B ctr/system/fifo/mesh_test.py
 python3 -B ctr/system/texfast/test.py
 python3 -B ctr/system/soundfast/test.py
 python3 -B ctr/pica/test_battle_stage.py
+python3 -B ctr/pica/test_backdrop.py
 python3 -B ctr/wide/tests/run.py
+
+# Summary editor
+python3 -B ctr/qol/test_summary.py
 
 # Save transfer
 python3 -B ctr/slots/trade_test.py

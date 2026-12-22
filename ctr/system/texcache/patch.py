@@ -10,8 +10,16 @@ def patch(root):
         s = validation(s)
     if "unsigned ctr_release_decoded_textures(void)" not in s:
         s = budget(s)
+    if "static int ctr_tex_reclaim(" not in s:
+        s = pressure(s)
     if old != s:
         path.write_text(s)
+    path = root / "engine/g3d/texture.c"
+    s, anchor = path.read_text(), '#include "g3d.h"\n'
+    if "ctr_rgba_malloc" not in s:
+        if s.count(anchor) != 1:
+            raise RuntimeError("Unexpected Eidos texture.c")
+        path.write_text(s.replace(anchor, anchor + HOOKS))
 
 
 def validation(s):
@@ -100,6 +108,80 @@ static void store_clear(void)""")
         store_clear();     /* between frames: nothing borrows from it now */
     }""", "    ctr_tex_trim();")
     return s
+
+
+def pressure(s):
+    # Text edits stay valid for a build staged before this step existed.
+    def edit(old, new, count=1):
+        nonlocal s
+        if s.count(old) != count:
+            raise RuntimeError(f"Unexpected Eidos texture decode near {old!r}")
+        s = s.replace(old, new)
+
+    edit("    enum { budget = 2u * 1024u * 1024u, grace = 4u };",
+         "    enum { grace = 4u };\n    const unsigned budget = ctr_tex_budget();")
+    edit("static void ctr_tex_trim(void)", pool() + "static void ctr_tex_trim(void)")
+    edit("static int decode_vram_texture(",
+         Path(__file__).with_name("pressure.inc").read_text() + "\nstatic int decode_vram_texture(")
+    edit("texel = ctr_tex_workspace(0,", "texel = ctr_tex_scratch(0,")
+    edit("pal = ctr_tex_workspace(1,", "pal = ctr_tex_scratch(1,")
+    edit("(TexStore *)realloc(g_store,", "(TexStore *)ctr_tex_grow(g_store,")
+    edit("(TexCacheEntry *)realloc(\n            g_hw.cache,", "(TexCacheEntry *)ctr_tex_grow(\n            g_hw.cache,")
+    # The hash is stored before decoding, so that a failure can void it.
+    edit("""            rc = g3d_texture_decode(&s->tex, fmt, w, h, texel, bytes, pal,
+                                    pbytes, (int)((tp >> 29) & 1u));
+            s->hash = hash;
+""", """            s->hash = hash;
+            rc = ctr_tex_decode(s, fmt, w, h, texel, bytes, pal,
+                                pbytes, (int)((tp >> 29) & 1u));
+""")
+    edit("""        rc = g3d_texture_decode(&s->tex, fmt, w, h, texel, bytes, pal, pbytes,
+                                (int)((tp >> 29) & 1u));
+""", """        rc = ctr_tex_decode(s, fmt, w, h, texel, bytes, pal, pbytes,
+                            (int)((tp >> 29) & 1u));
+""")
+    return "#include <errno.h>\n#ifdef __3DS__\n#include <malloc.h>\n#endif\n" + s
+
+
+def pool():
+    return Path(__file__).with_name("pool.inc").read_text() + LIMIT
+
+
+# The store owns every picture texture.c makes in the game.
+HOOKS = '''
+void *ctr_rgba_malloc(size_t size);
+void *ctr_rgba_calloc(size_t count, size_t size);
+void ctr_rgba_free(void *p);
+#define malloc ctr_rgba_malloc
+#define calloc ctr_rgba_calloc
+#define free ctr_rgba_free
+'''
+
+
+# Old pictures only save time. Keep a quarter of them once less than 1.5 MiB
+# is left (the stack takes 1 MiB of the heap). The game needs it more.
+LIMIT = """#ifdef __3DS__
+extern u32 __ctru_heap_size;
+#endif
+static unsigned ctr_tex_budget(void)
+{
+    static u32 asked;
+    static int low;
+#ifdef __3DS__
+    if (!asked || ctr_tex_swap - asked >= 64u) {
+        asked = ctr_tex_swap;
+        const u32 used = (u32)mallinfo().uordblks;
+        low = used + 2560u * 1024u > __ctru_heap_size;
+        if (ctr_tex_lent && ctr_tex_swap - ctr_tex_lent >= 256u &&
+            used + (ctr_pool ? 0 : TEX_SPACE + PAL_SPACE) + 2048u * 1024u <= __ctru_heap_size)
+            ctr_pool_return();
+    }
+#endif
+    (void)asked;
+    return low ? 512u * 1024u : 2048u * 1024u;
+}
+
+"""
 
 
 if __name__ == "__main__":

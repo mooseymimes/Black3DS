@@ -122,6 +122,19 @@ static int ctr_battle_planes(const G2dHwState *hw,u32 dc,PicaBattle *out)
     return ctr_obj_plane(hw,dc,out);
 }
 
+/* The full-screen picture of a move. The effect script puts it on BG3 at
+ * the camera's own priority, so BG0 wins the tie and the picture shows
+ * only where the 3D view is empty or translucent. BG3 is not a first
+ * blend target, so its own pixels stay opaque. */
+static int ctr_backdrop(const G2dHwState *hw,PicaBackdrop *out)
+{
+    if (bw_rd32(hw->io+12)!=0xcc094a08u || !ctr_field_layer(hw,&out->tiles,0xcc09u)) return 0;
+    const u32 scroll=bw_rd32(hw->io+0x1c);
+    out->hofs=scroll&511u;
+    out->vofs=(scroll>>16)&511u;
+    return 1;
+}
+
 /* BG2 must not obscure BG0 under an alpha-blended place name. In a
  * 4bpp text layer a tile is transparent iff all its nibbles are zero. */
 static int ctr_clear_tiles(const PicaTileLayer *p)
@@ -140,7 +153,7 @@ static int ctr_clear_tiles(const PicaTileLayer *p)
 
 static int ctr_field_screen(u8 *top,u8 *bottom)
 {
-    if (!ctr_scene_wide() || ctr_bgfx_active() || ctr_weather_active() ||
+    if (!ctr_scene_wide() || (ctr_bgfx_active() && !ctr_effects) || ctr_weather_active() ||
         g_gpu_export || g_bg_only || g_shift_x ||
         g_shift_y || g_obj_dx || g_obj_dy || g_hide_main_bgs || g_zero_out) return 0;
     G2dHwState hw;
@@ -153,6 +166,7 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
     unsigned alpha=0x0010;
     int shade=0, field_obj=0, field_banner=0;
     PicaBattle planes={0}, *battle=NULL;
+    PicaBackdrop picture;
     /* Direct graphics without scroll, mosaic, window masks, or captures.
      * Preserve both priority levels for the message box and its glyphs. */
     const u32 controls=ctr_3d_controls(hw.io);
@@ -199,12 +213,17 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
             bw_rd32(hw.io+0x50)!=0x00100142u || !ctr_field_layer(&hw,&fg,0x700)) return 0;
         hud=&fg;
     } else if (dc==0x00111f18u || dc==0x00111d18u) {
+        if (ctr_bgfx_active()) return 0;
         battle=&planes;
-    } else if (dc==0x00111118u) {
+    } else if (dc==0x00111118u || (dc==0x00111918u && ctr_bgfx_active())) {
         /* Battle camera with the message layers off. Only BG1 is an
          * alpha source here and it is disabled. Opaque priority 0/1
          * sprites are in front of the priority 1 camera. */
         if ((controls&0xffff)!=1 || bw_rd16(hw.io+0x50)!=0x3d42u) return 0;
+        if (dc&0x800u) {
+            if (!ctr_backdrop(&hw,&picture)) return 0;
+            planes.art=&picture;
+        }
         field_obj=1;
     } else if (dc!=0x00210118u || bw_rd16(hw.io+0x50)) return 0;
     g2d_tables_init();
@@ -220,7 +239,7 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
         /* Keep the stricter field OBJ validation above. Only then
          * enable the third texture, which has its own upload surface. */
         if (field_banner) planes.enabled=4;
-        if (planes.obj || field_banner) battle=&planes;
+        if (planes.obj || field_banner || planes.art) battle=&planes;
     } else if (!ctr_empty_obj(&hw,dc)) return 0;
     G2dColor c=bgr555(bw_rd16(hw.pal));
     u32 color=0xff000000u|c.r|((u32)c.g<<8)|((u32)c.b<<16);
@@ -250,7 +269,10 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
     extern void ctr_present_queue_view(int views);
     ctr_present_queue_view(views);
     CTR_END(METRIC_QUEUE,lcd_start);
-    if (ctr_collect) ++ctr_gpu_direct;
+    if (ctr_collect) {
+        ++ctr_gpu_direct;
+        ctr_gpu_effects+=planes.art!=NULL;
+    }
     static int first_field=1;
     if (first_field) { first_field=0; ctr_event("field displayed",views,dc); }
     return 1;

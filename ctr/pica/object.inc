@@ -6,7 +6,7 @@ static void object_init(void)
     C3D_BoolUnifSet(GPU_VERTEX_SHADER,object.flag,false);
     if (!skin.ready || !C3Di_RenderQueueWaitDone || !access("oldscenery",R_OK)) {
         pica_object_mode=0;
-        ctr_title_fast=ctr_rooms=0;
+        ctr_title_fast=ctr_rooms=ctr_effects=0;
         if (!skin.ready || !C3Di_RenderQueueWaitDone) return;
     }
     object.data=linearAlloc(OBJECT_BYTES);

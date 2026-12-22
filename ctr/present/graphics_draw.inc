@@ -131,13 +131,14 @@ static void difficulty_footer(const char *help)
 static void qol_page(void)
 {
     static const char *names[QOL_ROWS]={
-        "PARTY EXP SHARE","QUICK EXP MESSAGES","AUTO-RUN","INSTANT TEXT","SMOOTH BATTLES"};
+        "PARTY EXP SHARE","QUICK EXP MESSAGES","AUTO-RUN","INSTANT TEXT","SMOOTH BATTLES","SUMMARY EDITOR"};
     static const char *hints[QOL_ROWS]={
         "FOUGHT 100%   BENCH 50%",
         "SHORTEN TEAM EXP MESSAGES.",
         "WITH RUNNING SHOES HOLD B TO WALK.",
         "SHOW TEXT AT ONCE. KEEP PROMPTS.",
-        "OLD 3DS - STEADIER DURING EFFECTS."};
+        "OLD 3DS - STEADIER DURING EFFECTS.",
+        "ADDS A STAT EDITING TAB TO SUMMARY."};
     label(6,4,"QUALITY OF LIFE",2,PAPER);
     graphics_tab(188,62,"L  BACK",true);
     for (unsigned i=0;i<QOL_ROWS;++i) {
@@ -145,14 +146,14 @@ static void qol_page(void)
         bool focus=difficulty.option==i;
         bool on=i==QOL_SHARE ? difficulty.share : !!(difficulty.flags&qol_bit(i));
         bool inactive=i==QOL_QUICK_EXP && !difficulty.share;
-        bevel(6,y+1,244,21,4,RGB8(155,165,175));
-        bevel(6,y,244,21,4,INK);
-        bevel(8,y+2,240,17,3,focus ? SKY : RGB8(64,68,75));
-        label(15,y+7,names[i],1,focus ? INK : inactive ? SILVER : PAPER);
-        bevel(162,y+3,84,15,3,INK);
-        arrow(171,y+10,-1,focus ? SKY : SILVER);
-        arrow(235,y+10,1,focus ? SKY : SILVER);
-        label(on ? 198 : 195,y+7,on ? "ON" : "OFF",1,on && !inactive ? SKY : SILVER);
+        bevel(6,y+1,244,18,4,RGB8(155,165,175));
+        bevel(6,y,244,18,4,INK);
+        bevel(8,y+2,240,14,3,focus ? SKY : RGB8(64,68,75));
+        label(15,y+6,names[i],1,focus ? INK : inactive ? SILVER : PAPER);
+        bevel(162,y+3,84,12,3,INK);
+        arrow(171,y+9,-1,focus ? SKY : SILVER);
+        arrow(235,y+9,1,focus ? SKY : SILVER);
+        label(on ? 198 : 195,y+6,on ? "ON" : "OFF",1,on && !inactive ? SKY : SILVER);
     }
     difficulty_footer(difficulty.option==QOL_QUICK_EXP && !difficulty.share ?
                       "REQUIRES PARTY EXP SHARE." : hints[difficulty.option]);

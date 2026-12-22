@@ -2,8 +2,8 @@
  * commit a choice when the player applies it from the idle field menu. */
 unsigned ctr_difficulty, ctr_party_exp;
 enum { DIFFICULTIES=4, DIFFICULTY_TOP=26, DIFFICULTY_STEP=21, EXP_TOP=126 };
-enum { QOL_SHARE, QOL_QUICK_EXP, QOL_RUN, QOL_TEXT, QOL_BATTLE, QOL_ROWS };
-enum { QOL_TOP=28, QOL_STEP=24, QOL_FLAGS=(1u<<(QOL_ROWS-1))-1u };
+enum { QOL_SHARE, QOL_QUICK_EXP, QOL_RUN, QOL_TEXT, QOL_BATTLE, QOL_SUMMARY, QOL_ROWS };
+enum { QOL_TOP=28, QOL_STEP=20, QOL_FLAGS=(1u<<(QOL_ROWS-1))-1u };
 static unsigned qol_flags;
 static struct {
     bool open, failed, qol, share, more;
@@ -17,6 +17,7 @@ int ctr_qol_auto_run(void) { return !!(qol_flags&qol_bit(QOL_RUN)); }
 int ctr_qol_instant_text(void) { return !!(qol_flags&qol_bit(QOL_TEXT)); }
 int ctr_qol_fast_exp(void) { return ctr_party_exp==1 && (qol_flags&qol_bit(QOL_QUICK_EXP)); }
 int ctr_qol_battle(void) { return !!(qol_flags&qol_bit(QOL_BATTLE)); }
+int ctr_qol_summary(void) { return !!(qol_flags&qol_bit(QOL_SUMMARY)); }
 
 static void difficulty_init(void)
 {

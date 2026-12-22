@@ -23,14 +23,14 @@ typedef struct {
 extern CtrObjectStats ctr_object_stats;
 extern int pica_object_mode;
 /* The field views and solid screens that skip software composition. */
-extern int ctr_rooms, ctr_title_fast, ctr_async;
+extern int ctr_rooms, ctr_title_fast, ctr_async, ctr_effects;
 extern unsigned ctr_room_views, ctr_solid_frames;
 extern unsigned ctr_lcd_bands,ctr_lcd_possible,ctr_upload_queued,ctr_upload_resolved;
 extern unsigned ctr_menu_pairs;
 extern unsigned ctr_tex_checks,ctr_tex_current,ctr_bind_checks,ctr_bind_current;
 extern unsigned ctr_history_frames;
 extern unsigned ctr_retry_frames;
-extern unsigned ctr_gpu_direct;
+extern unsigned ctr_gpu_direct, ctr_gpu_effects;
 extern unsigned ctr_encounter_frames;
 extern unsigned ctr_wide_misses;
 extern unsigned ctr_wide_state[9];

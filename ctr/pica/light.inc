@@ -59,6 +59,7 @@ typedef struct CtrSun {
     float key_x,key_y,key_z;
     int red,green,blue;
     float haze_scale;
+    fx32 haze_near,haze_far; /* W where the ramp starts and ends */
     int diorama,night;
 } CtrSun;
 
@@ -101,6 +102,11 @@ static CtrSun ctr_sun_begin(int views, const fx32 *m)
         /* W is measured in projected fx32. Anchor visibility to the game's
          * actual camera target, independent of stereo convergence settings. */
         result.haze_scale=4096.f*20.f/(field->distance*-(float)m[11]);
+        const float end=30.f/result.haze_scale;
+        if (end<0x3fffffff) {
+            result.haze_near=(fx32)(19.f/result.haze_scale);
+            result.haze_far=(fx32)end;
+        }
         unsigned fog=field->fog;
         unsigned r=fog&31, g=(fog>>5)&31, b=(fog>>10)&31;
         pica_haze_color(0xff000000u | (r*255/31) | (g*255/31<<8) | (b*255/31<<16));
@@ -192,4 +198,81 @@ static inline unsigned ctr_transmittance(const CtrSun *sun, fx32 w)
      * in the rasterizer keeps adjoining terrain triangles continuous. */
     float fog=w*sun->haze_scale-19.f;
     return fog<=0 ? 31 : fog>=11 ? 20 : 31-(unsigned)(fog+.5f);
+}
+
+/* Haze is flat up to W 19 and beyond 30 in the units above, but the GPU
+ * blends it evenly from corner to corner. One surface can carry a whole
+ * column of trees. Its far corner then hazed the nearest tree, where there
+ * should be none, and washed out the middle of the trees. Cut triangles
+ * where the ramp starts and ends. Both sides of a shared edge make the same
+ * point, whatever their winding. Returns corners, three to a triangle.
+ * S and T gain eight fraction bits, so that no texel moves. */
+enum { CTR_HAZE_CUT=21, CTR_HAZE_FINE=256 };
+static void ctr_haze_point(G3dVertex *o,const G3dVertex *a,const G3dVertex *b,fx32 w)
+{
+    if (a->w>b->w) { const G3dVertex *c=a; a=b; b=c; }
+    const float t=(float)(w-a->w)/(float)(b->w-a->w);
+    *o=*a;
+#define CTR_HAZE_MIX(field) o->field=a->field+(s32)__builtin_floorf(((float)b->field-(float)a->field)*t+.5f)
+    CTR_HAZE_MIX(x); CTR_HAZE_MIX(y); CTR_HAZE_MIX(z);
+    CTR_HAZE_MIX(s); CTR_HAZE_MIX(t);
+    CTR_HAZE_MIX(r); CTR_HAZE_MIX(g); CTR_HAZE_MIX(b);
+#undef CTR_HAZE_MIX
+    o->w=w;
+}
+
+static unsigned ctr_haze_cut(const CtrSun *sun,const G3dVertex *const v[3],G3dVertex *out)
+{
+    const fx32 edge[4]={INT32_MIN,sun->haze_near,sun->haze_far,INT32_MAX};
+    unsigned n=0;
+    for (unsigned band=0;band<3;++band) {
+        const fx32 near_w=edge[band],far_w=edge[band+1];
+        G3dVertex ring[6];
+        unsigned m=0;
+        for (unsigned k=0;k<3;++k) {
+            const G3dVertex *a=v[k],*b=v[(k+1)%3];
+            if (a->w>=near_w && a->w<=far_w) ring[m++]=*a;
+            const fx32 first=a->w<b->w ? near_w : far_w,last=a->w<b->w ? far_w : near_w;
+            const fx32 low=a->w<b->w ? a->w : b->w,high=a->w<b->w ? b->w : a->w;
+            if (first>low && first<high) ctr_haze_point(ring+m++,a,b,first);
+            if (last>low && last<high) ctr_haze_point(ring+m++,a,b,last);
+        }
+        for (unsigned k=2;k<m;++k) {
+            out[n++]=ring[0]; out[n++]=ring[k-1]; out[n++]=ring[k];
+        }
+    }
+    return n;
+}
+
+/* Asked for every hazed surface. Nearly all lie within one part of the ramp. */
+static inline int ctr_haze_crosses(const CtrSun *sun,const G3dGeom *g,const G3dPoly *p)
+{
+    const u32 *ix=g->idx+p->first,*const end=ix+p->count;
+    const G3dVertex *const v=g->verts;
+    const fx32 lo=sun->haze_near,hi=sun->haze_far;
+    unsigned parts=0;
+    for (const u32 *i=ix;i<end;++i) {
+        const fx32 w=v[*i].w;
+        parts|=w<=lo ? 1 : w<hi ? 2 : 4;
+    }
+    if (__builtin_expect(!(parts&(parts-1)),1)) return 0;
+    for (;ix<end;++ix) if (v[*ix].ctr_perspective!=1 || v[*ix].w<=0) return 0;
+    return hi!=0;
+}
+
+/* A quad keeps the two triangles it is drawn with. */
+static unsigned ctr_haze_face(const CtrSun *sun,const G3dGeom *g,const G3dPoly *p,G3dVertex *out)
+{
+    const u32 *ix=g->idx+p->first;
+    G3dVertex fine[4];
+    for (unsigned j=0;j<p->count;++j) {
+        fine[j]=g->verts[ix[j]];
+        fine[j].s*=CTR_HAZE_FINE; fine[j].t*=CTR_HAZE_FINE;
+    }
+    unsigned n=0;
+    for (unsigned j=2;j<p->count;++j) {
+        const G3dVertex *v[3]={fine,fine+j-1,fine+j};
+        n+=ctr_haze_cut(sun,v,out+n);
+    }
+    return n;
 }

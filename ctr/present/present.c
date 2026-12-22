@@ -369,7 +369,7 @@ int ctr_present_poll(CtrInput *input)
     if ((keys & SCENERY_COMBO) == SCENERY_COMBO) {
         if (!scenery_latched) {
             pica_object_mode = !pica_object_mode;
-            ctr_async = ctr_title_fast = ctr_rooms = pica_object_mode;
+            ctr_async = ctr_title_fast = ctr_rooms = ctr_effects = pica_object_mode;
             ctr_event("scenery renderer", pica_object_mode, diag.frame);
         }
         scenery_latched = true;

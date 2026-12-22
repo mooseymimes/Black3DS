@@ -428,6 +428,43 @@ static void room_views(void)
     ctr_rooms=1; field=was_field; battle=was_battle;
 }
 
+/* A move may hide the whole stage. Keep the margins of a battle that
+ * already opened them, but only while its text layers are off or a move
+ * picture is loaded, and never past the end of the battle. */
+static void effect_views(void)
+{
+    extern int ctr_effects;
+    extern void ctr_bgfx_load(unsigned),ctr_bgfx_clear(void);
+    const unsigned was_field=field,was_battle=battle;
+    CtrViewStats open={.sum=8*40960,.n=8,.closest=40960,.farthest=81920,.left=1,.right=1};
+    CtrViewStats side=open,none={0},flat=open;
+    side.right=0;
+    flat.farthest=40961;
+    const CtrViewStats *hidden[]={&side,&none,&flat};
+    field=0;
+    for (unsigned i=0;i<16;++i) {
+        const int on=i&1,seen=(i>>1)&1,text=(i>>2)&1,picture=(i>>3)&1;
+        battle=0;
+        assert(!ctr_view_accepts(&none));
+        battle=3;
+        ctr_effects=on;
+        bw_io_write32(0x04000000u,text ? 0x00111f18u : 0x00111118u);
+        if (picture) ctr_bgfx_load(3); else ctr_bgfx_clear();
+        if (seen) assert(ctr_view_accepts(&open));
+        for (unsigned k=0;k<3;++k) {
+            assert(!!ctr_view_accepts(hidden[k])==(on && seen && (!text || picture)));
+            assert(!!ctr_view_finish(hidden[k])==(on && seen && (!text || picture)));
+        }
+        battle=0;
+        assert(!ctr_view_accepts(&none));
+        battle=3;
+        assert(!ctr_view_accepts(&none));
+    }
+    ctr_bgfx_clear();
+    bw_io_write32(0x04000000u,0);
+    ctr_effects=1; field=was_field; battle=was_battle;
+}
+
 int main(void)
 {
     bw_ds_reset();
@@ -496,6 +533,7 @@ int main(void)
     check_sunlight();
     check_pica();
     room_views();
+    effect_views();
     puts("3DS widescreen and stereo GX smoke test passed");
     return 0;
 }

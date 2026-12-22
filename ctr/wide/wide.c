@@ -105,14 +105,31 @@ int ctr_view_mono_field(void)
  * other margin is as empty as the space beyond that wall. Refusing such a
  * view costs a readback and software composition for the whole visit. */
 int ctr_rooms = 1;
+/* A move can hide the stage behind a full-screen picture, or point the
+ * camera where nothing reaches the screen edges. The margins opened with
+ * the battle, so keep them, and the direct path with them, until it ends.
+ * Every move animation runs with the three text layers off. */
+int ctr_effects = 1;
+static int battle_open;
+static int effect_view(void)
+{
+    extern u32 bw_io_read32(u32);
+    return ctr_effects && battle_open &&
+           (ctr_bgfx_active() || (bw_io_read32(0x04000000u) & ~0x1000u) == 0x00110118u);
+}
 unsigned ctr_room_views;
 
 int ctr_view_accepts(const CtrViewStats *s)
 {
-    if (!s->n || s->farthest-s->closest < s->farthest/32) return 0;
-    if (s->left && s->right) return 1;
-    return ctr_rooms && (s->left || s->right) && bw_overlay_is_loaded(21) &&
-           !(bw_overlay_is_loaded(93) && bw_overlay_is_loaded(94));
+    const int battle = bw_overlay_is_loaded(93) && bw_overlay_is_loaded(94);
+    if (!battle) battle_open = 0;
+    if (!s->n || s->farthest-s->closest < s->farthest/32) return battle && effect_view();
+    if (s->left && s->right) {
+        battle_open |= battle;
+        return 1;
+    }
+    if (battle) return effect_view();
+    return ctr_rooms && (s->left || s->right) && bw_overlay_is_loaded(21);
 }
 
 int ctr_view_finish(const CtrViewStats *s)

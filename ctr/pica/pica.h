@@ -111,6 +111,11 @@ void pica_object_flush(int slot);
 int pica_object_batch(int slot,const unsigned char *rgba,unsigned tw,unsigned th,unsigned long long hash,
                       unsigned wrap,unsigned attr,const float *row);
 int pica_sprint_ready(void);
+/* A 64x64-cell map behind the 3D view, scrolled in pixels. */
+typedef struct {
+    PicaTileLayer tiles;
+    unsigned hofs, vofs;
+} PicaBackdrop;
 typedef struct {
     PicaTileLayer bg[3];
     unsigned enabled, alpha, priority;
@@ -118,6 +123,7 @@ typedef struct {
     /* For mixed-priority battle sprites a set bit selects the back plane. */
     const unsigned char *behind;
     const PicaObjBatch *quads;
+    const PicaBackdrop *art;
 } PicaBattle;
 int pica_feedback(unsigned used, const PicaTileLayer *overlay, unsigned backdrop,
                   unsigned weight, unsigned char *bank);

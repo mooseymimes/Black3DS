@@ -26,7 +26,7 @@ unsigned ctr_history_frames;
 unsigned ctr_retry_frames;
 unsigned ctr_worker_tasks;
 unsigned ctr_audio_tasks;
-unsigned ctr_gpu_direct;
+unsigned ctr_gpu_direct, ctr_gpu_effects;
 unsigned ctr_encounter_frames;
 static unsigned ctr_native_frames;
 static unsigned ctr_gpu_fades;
@@ -114,15 +114,22 @@ static void link_open(void)
 {
     if (!__3dslink_host.s_addr) return;
     ctr_netlaunch = 1;
-    socket_mem = memalign(0x1000, 0x100000);
-    if (!socket_mem) return;
-    if (R_FAILED(socInit(socket_mem, 0x100000))) {
+    /* One outgoing log needs little. The usual 1 MiB is left as a fallback:
+     * it is memory the game can run short of in battles. */
+    for (u32 size = 0x40000; link_fd < 0 && size <= 0x100000; size *= 4) {
+        socket_mem = memalign(0x1000, size);
+        if (!socket_mem) break;
+        if (R_SUCCEEDED(socInit(socket_mem, size))) {
+            errno = 0;
+            link_fd = link3dsConnectToHost(false, false);
+            /* With nobody listening yet, ctr_link_tick tries again later. */
+            if (link_fd >= 0 || (errno != ENOMEM && errno != ENOBUFS) || size == 0x100000) break;
+            socExit();
+        }
         free(socket_mem);
         socket_mem = NULL;
-        return;
     }
-    atexit(link_close);
-    link_fd = link3dsConnectToHost(false, false);
+    if (socket_mem) atexit(link_close);
     if (link_fd >= 0) {
         link_hello();
         bool newer = false;
@@ -201,7 +208,8 @@ void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
         ctr_defer_queued=ctr_defer_done=ctr_defer_dropped=0;
     }
     if (ctr_gpu_direct) {
-        snprintf(line,sizeof line,"CTR PICA direct %u of %u shown\n",ctr_gpu_direct,shown);
+        snprintf(line,sizeof line,"CTR PICA direct %u of %u shown, effect pictures %u\n",ctr_gpu_direct,shown,ctr_gpu_effects);
+        ctr_gpu_effects=0;
         ctr_report_line(line);
         ctr_gpu_direct=0;
     }
@@ -530,6 +538,6 @@ static void ctr_scenery_report(unsigned frame)
         ctr_async_frames=ctr_async_early=0;
         ctr_async_wait=0;
     }
-    if (alternate) ctr_async=ctr_title_fast=ctr_rooms=pica_object_mode=!pica_object_mode;
+    if (alternate) ctr_async=ctr_title_fast=ctr_rooms=ctr_effects=pica_object_mode=!pica_object_mode;
     ctr_voice_report();
 }

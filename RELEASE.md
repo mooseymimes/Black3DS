@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- Battlers, shadows and field sprites could turn into solid white shapes when the game ran short of memory, and stay that way. Old pictures and caches are now freed, and the picture is tried again.
+- Natures had no effect on stats. They now raise and lower stats as they should. Existing stats are corrected the next time the game recalculates them, such as at a level up.
+- Distance haze no longer covers the middle of nearby trees in the first town.
+- Moves with a full-screen picture stay on the GPU instead of dropping to the slow 2D renderer.
+
+**Added**
+
+- [Summary editor](README.md#summary-editor) for EVs, IVs, nature and ability. It is a Quality of Life setting and starts off.
+
+**Good to know**
+
+- All of this has been checked in an emulator, not yet on a console.
+- Going back to an older version after turning the summary editor on can reset your difficulty and Quality of Life settings.
+- Haze costs slightly more than before in places with many trees.
+
 ## v0.1.0-rc.8
 
 **Fixed**

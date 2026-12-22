@@ -82,6 +82,8 @@ int ctr_scene_feedback(const PicaTileLayer *overlay, unsigned back,
 #endif
     return pica_pending==1 && pica_feedback(pica_count,overlay,back,weight,bank);
 }
+#include "pica/haze.inc"
+
 static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3, int views, int pack)
 {
 #ifdef CTR_LATE
@@ -94,7 +96,8 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
 #else
     const int empty=!g->n_polys;
 #endif
-    if (empty || g->n_polys>PICA_POLYS ||
+    /* An empty wide scene is a move's picture on its own. */
+    if ((empty && !views) || g->n_polys>PICA_POLYS ||
         (d3 & 0x4000) || cd != 32767 ||
         (t->width!=256 && t->width!=320) || t->height!=192 ||
         /* A capture consumes the 256-wide readback, even on a skipped
@@ -306,7 +309,14 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
                 if (next!=light) base=used;
                 light=next;
             }
-            for (unsigned j=0; j<poly->count; ++j) {
+            if (haze && (light || scenery_haze) && ctr_haze_crosses(&sun,g,poly) &&
+                /* Keep room for every polygon that is still to come. */
+                used+2*CTR_HAZE_CUT+4*(g->n_polys-i)<=PICA_CORNERS &&
+                end+2*CTR_HAZE_CUT+6*(g->n_polys-i)<=PICA_VERTICES) {
+                const unsigned corners=ctr_haze_stage(&sun,g,poly,buffer,packed,&range,used,du,dv,
+                                                      views==2,band==2,table);
+                for (unsigned j=0; j<corners; ++j) elements[end++]=used++;
+            } else for (unsigned j=0; j<poly->count; ++j) {
                 const unsigned idx=g->idx[poly->first+j];
                 if (j==3) {
                     elements[end]=elements[end-3]; elements[end+1]=elements[end-1]; end+=2;

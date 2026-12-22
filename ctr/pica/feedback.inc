@@ -128,7 +128,7 @@ static int feedback_init(void)
     if (fx.state) return fx.state > 0;
     fx.state = -1;
     if (!access("cpucompose",R_OK)) return 0;
-    fx.quad = linearAlloc(sizeof(PicaVertex)*6);
+    fx.quad = linearAlloc(sizeof(PicaVertex)*12);
     if (!fx.quad || !make_surface(&fx.world,1,1) ||
         !make_surface(&fx.history[0],0,1) || !make_surface(&fx.history[1],0,1) ||
         !make_surface(&fx.seed,0,0) || !make_surface(&fx.bg[0].layer,0,0)) {
@@ -140,8 +140,11 @@ static int feedback_init(void)
     for (unsigned i=0;i<6;i++) {
         float x=ix[i]==1 || ix[i]==2, y=ix[i]<2;
         fx.quad[i]=(PicaVertex){2*x-1,1-2*y,-.5f,1,x,1-.75f*y,2*x-1,255,255,255,31};
+        /* The same rectangle over 320x192 texels of a 512x256 texture. */
+        fx.quad[6+i]=fx.quad[i];
+        fx.quad[6+i].u=.625f*x-.0625f;
     }
-    GSPGPU_FlushDataCache(fx.quad,6*sizeof(*fx.quad));
+    GSPGPU_FlushDataCache(fx.quad,12*sizeof(*fx.quad));
     fx.state=1;
     fprintf(stderr,"PICA feedback ready, %lu KiB linear remaining\n",
             (unsigned long)linearSpaceFree()/1024);

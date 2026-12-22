@@ -165,24 +165,24 @@ static void preferences(void)
 
 static void quality_of_life(void)
 {
-    const u8 on[]={'D','I','F','3',3,252,1,254,15,240};
-    assert(!ctr_qol_auto_run() && !ctr_qol_instant_text() && !ctr_qol_fast_exp() && !ctr_qol_battle());
+    const u8 on[]={'D','I','F','3',3,252,1,254,31,224};
+    assert(!ctr_qol_auto_run() && !ctr_qol_instant_text() && !ctr_qol_fast_exp() && !ctr_qol_battle() && !ctr_qol_summary());
     key(G_R);
     tap(157,117);
     assert(!difficulty.more);
     tap(158,110);
     assert(difficulty.more && difficulty.option==0);
     key(G_UP);
-    assert(difficulty.option==QOL_BATTLE);
+    assert(difficulty.option==QOL_SUMMARY);
     key(G_LEFT);
     key(G_DOWN);
-    assert(difficulty.option==0 && difficulty.flags==8);
+    assert(difficulty.option==0 && difficulty.flags==16);
     tap(188,12);
     assert(!difficulty.more);
     key(G_L);
-    assert(difficulty.more && difficulty.flags==8);
+    assert(difficulty.more && difficulty.flags==16);
     key(G_B);
-    assert(!ctr_qol_battle());
+    assert(!ctr_qol_summary());
     key(G_R);
     key(G_L);
     assert(!difficulty.flags && difficulty.option==0);
@@ -198,25 +198,27 @@ static void quality_of_life(void)
     tap(249,QOL_TOP+4*QOL_STEP-1);
     assert(difficulty.option==QOL_TEXT);
     tap(143,QOL_TOP+4*QOL_STEP);
-    assert(difficulty.flags==15 && difficulty.share && !qol_flags && !ctr_party_exp);
+    tap(249,QOL_TOP+6*QOL_STEP-1);
+    assert(difficulty.option==QOL_SUMMARY);
+    assert(difficulty.flags==31 && difficulty.share && !qol_flags && !ctr_party_exp);
     key(G_UP);
     FILE *capture=fopen("qol.rgba","wb");
     assert(capture && fwrite(graphics_lower(background),1,sizeof lower_panel,capture)==sizeof lower_panel);
     assert(!fclose(capture));
     key(G_A);
     check_config(on,sizeof on);
-    assert(ctr_qol_auto_run() && ctr_qol_instant_text() && ctr_qol_fast_exp() && ctr_qol_battle());
+    assert(ctr_qol_auto_run() && ctr_qol_instant_text() && ctr_qol_fast_exp() && ctr_qol_battle() && ctr_qol_summary());
     qol_flags=0;
     difficulty_init();
-    assert(qol_flags==15 && ctr_difficulty==3 && ctr_party_exp);
+    assert(qol_flags==31 && ctr_difficulty==3 && ctr_party_exp);
     key(G_R);
     key(G_Y);
     key(G_A);
     difficulty_init();
-    assert(!ctr_qol_fast_exp() && !ctr_party_exp && qol_flags==15);
+    assert(!ctr_qol_fast_exp() && !ctr_party_exp && qol_flags==31);
     assert(!rename(name,"difficulty.bak"));
     difficulty_init();
-    assert(qol_flags==15);
+    assert(qol_flags==31);
     assert(!rename("difficulty.bak",name));
     for (unsigned i=0;i<=sizeof on;++i) {
         u8 bad[sizeof on+1]={0};
@@ -232,6 +234,7 @@ static void quality_of_life(void)
         difficulty_init();
         assert(ctr_qol_fast_exp()==!!(mask&1) && ctr_qol_auto_run()==!!(mask&2));
         assert(ctr_qol_instant_text()==!!(mask&4) && ctr_qol_battle()==!!(mask&8));
+        assert(ctr_qol_summary()==!!(mask&16));
     }
 }
 
@@ -242,7 +245,7 @@ static void render_all(void)
     for (unsigned mask=0; mask<128+QOL_ROWS*64; ++mask) {
         difficulty.more=mask>=128;
         difficulty.option=difficulty.more ? (mask-128)/64 : 0;
-        difficulty.flags=difficulty.more ? (mask&15) : 0;
+        difficulty.flags=difficulty.more ? (mask&31) : 0;
         difficulty.row=mask&3;
         ctr_difficulty=(mask>>2)&3;
         difficulty.failed=!!(mask&16);

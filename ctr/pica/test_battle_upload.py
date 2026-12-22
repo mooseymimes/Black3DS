@@ -38,6 +38,11 @@ static void GSPGPU_FlushDataCache(u16 *p,unsigned n)
     calls++;
     bytes+=n;
 }
+/* test_backdrop.py covers the move pictures themselves. */
+static struct { int valid; unsigned idle; } art;
+static unsigned pictures,dropped;
+static int art_upload(const PicaBackdrop *in) { assert(in); ++pictures; return art.valid=!fail; }
+static void art_release(void) { art.valid=0; ++dropped; }
 static void sprint_upload(const PicaObjBatch *q,const u8 *colors)
 {
     assert(q && colors);
@@ -91,6 +96,17 @@ static void direct(void)
     assert(pica_direct(0,2,0,NULL,NULL,16,0,&b,0x800f)==2);
     assert(prepared==2 && finished==2 && flushed==1 && draws==2 && ends==2 && begun==3);
     assert(front[1][tile_offset(4,0)]==pica_5551(pal[34]|pal[35]<<8));
+    /* A picture that cannot upload rejects the frame before the fence.
+     * Its texture outlives the effect by 600 displays. */
+    PicaBackdrop picture={0};
+    b.art=&picture;
+    fail=1;
+    assert(!pica_direct(0,2,0,NULL,NULL,16,0,&b,0) && begun==3);
+    fail=0;
+    assert(pica_direct(0,2,0,NULL,NULL,16,0,&b,0)==2 && pictures==2 && art.valid);
+    b.art=NULL;
+    for (unsigned i=0;i<600;++i) assert(pica_direct(0,2,0,NULL,NULL,16,0,NULL,0)==2 && art.valid);
+    assert(pica_direct(0,2,0,NULL,NULL,16,0,NULL,0)==2 && !art.valid && dropped==1);
     puts("Opaque fade, blocked frame and stereo resume checked with changed HUD.");
 }
 static void check(void)
