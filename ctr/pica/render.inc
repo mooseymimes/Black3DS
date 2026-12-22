@@ -125,6 +125,7 @@ static struct {
 } rigid;
 
 #include "object_state.inc"
+#include "loose.inc"
 
 static int pica_mesh_enabled(void)
 {
@@ -239,7 +240,7 @@ static int pica_init(void)
     C3D_FVUnifSet(GPU_VERTEX_SHADER,rigid.tex_offset,0,0,0,0);
     if (rigid.uniform>=0 && rigid.uniform<C3D_FVUNIF_COUNT)
         C3D_FVUnifSet(GPU_VERTEX_SHADER,rigid.uniform,0,0,0,0);
-    vertices = linearAlloc(PICA_CORNERS * sizeof(*vertices) + PICA_VERTICES * sizeof(u16));
+    vertices = linearAlloc(LOOSE_START + LOOSE_CORNERS * sizeof(*vertices));
     readback = linearAlloc(320 * 384 * 4);
     if (!vertices || !readback) return 0;
     target[0] = C3D_RenderTargetCreate(256, 192, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
@@ -396,6 +397,7 @@ static void flush_geometry(unsigned used)
     flush_range(vertices,vertex_bytes(start),vertex_bytes(used));
     unsigned first=battle_elements.active ? battle_commit_indices(indices,scene.indices) : skin.indices;
     flush_range(indices,first*sizeof(*indices),scene.indices*sizeof(*indices));
+    loose_prepare();
 }
 
 void pica_projection(float focus, float gain, float lo, float hi, float pivot)
@@ -612,7 +614,7 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
     static const C3D_FVec zero_offset;
     const C3D_FVec *offset=&zero_offset;
     const C3D_FVec *scroll=&zero_offset;
-    unsigned next_rigid=0;
+    unsigned next_rigid=0,next_loose=0;
     int last_w=-1, last_h=-1, normal_wrap=-1;
     for (unsigned i=0;i<scene.n;++i) {
         const PicaBatch *b=&scene.batch[i];
@@ -766,7 +768,9 @@ bind_diffuse:
             C3D_TexSetWrap(last,pica_wrap(b->wrap),pica_wrap(b->wrap>>1));
             C3D_TexBind(0,last);
         }
-        if (scene.indices)
+        if (next_loose<loose.n && loose.batch[next_loose]==i)
+            C3D_DrawArrays(GPU_TRIANGLES,loose.slot[next_loose++],b->count);
+        else if (scene.indices)
             C3D_DrawElements(GPU_TRIANGLES,b->count,C3D_UNSIGNED_SHORT,indices+b->first);
         else
             C3D_DrawArrays(GPU_TRIANGLES,b->first,b->count);

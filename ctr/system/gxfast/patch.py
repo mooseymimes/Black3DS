@@ -20,6 +20,20 @@ def patch_clip(path):
         anchor, helper + "\n" + anchor))
 
 
+def patch_reserve(path):
+    # The interpreter comparisons stage gx.c without the hardware path.
+    if not path.exists():
+        return
+    text = path.read_text()
+    anchor = "    g3d_gx_init(&g_hw.gx, &g_hw.geom);\n"
+    if "ctr_geom_reserve(" in text:
+        return
+    if text.count(anchor) != 1 or text.count("void g3d_hw_reset(void)\n{") != 1:
+        raise ValueError("Unexpected hardware reset")
+    path.write_text(text.replace(anchor, "    ctr_geom_reserve(&g_hw.geom);\n" + anchor).replace(
+        "void g3d_hw_reset(void)\n{", "extern void ctr_geom_reserve(G3dGeom *);\nvoid g3d_hw_reset(void)\n{"))
+
+
 def patch(root):
     file = root / "engine/g3d/gx.c"
     patch_clip(file.with_name("mtx.c"))
@@ -59,6 +73,7 @@ static u8 c5to8(u32 v)
     for scale, shift in ((8, 3), (64, 6)):
         for operand in ("par[0]", "par[0] >> 10", "par[0] >> 20"):
             replace(f"(sx10({operand}) << {shift})", f"(sx10({operand}) * {scale})")
+    section("static int grow(void **p,", "/* -----", Path(__file__).with_name("grow.inc").read_text())
     anchor = "static void emit_vertex(G3dGx *gx)"
     replace(anchor, Path(__file__).with_name("ops.inc").read_text() + "\n" + anchor)
     # No ABI call with eight arguments for each vertex. Keep the stack
@@ -86,6 +101,12 @@ static u8 c5to8(u32 v)
                           gx->mtx.proj.m[11]) != 0;""")
     replace("    gx->batch_open = 0;\n    switch (gx->begin_mode) {",
             """    gx->batch_open = 0;
+    /* A corner that found no memory is missing from the list. The faces
+     * would take whatever lies behind it, so leave out the whole batch. */
+    if (gx->out && gx->batch_first + gx->batch_count > gx->out->n_verts) {
+        gx->batch_count = 0;
+        return;
+    }
     if (ctr_emit_batch(gx)) {
         gx->batch_count = 0;
         return;
@@ -114,6 +135,7 @@ static u8 c5to8(u32 v)
 
 """)
     file.write_text(text)
+    patch_reserve(file.with_name("hw3d.c"))
 
 
 if __name__ == "__main__":

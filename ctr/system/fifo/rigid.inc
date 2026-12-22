@@ -250,6 +250,12 @@ static int ctr_rigid_retain(void)
     return 1;
 }
 
+/* The first slot that a swap's own vertices must leave alone. */
+static unsigned ctr_rigid_floor(void)
+{
+    return ctr_rigid.valid ? CTR_RIGID_BASE : PICA_CORNERS;
+}
+
 static int ctr_rigid_begin(unsigned polys)
 {
     /* The same slot number addresses different bytes after a stride

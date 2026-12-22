@@ -27,6 +27,7 @@
 static void ctr_rigid_invalidate(void);
 static void ctr_rigid_reset(void);
 static int ctr_rigid_begin(unsigned polys);
+static unsigned ctr_rigid_floor(void);
 static int ctr_rigid_stage(const G3dGeom *,u32 *,PicaVertex *,u16 *,unsigned *,
                            float,float,int,float *);
 static void ctr_skin_materialize(void);
@@ -170,6 +171,13 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
                     !first_poly && CTR_SPRINT_ACTIVE && bw_overlay_is_loaded(21));
     unsigned moved=0,body_draws=0;
 #endif
+    /* Resident scenery lives in the last slots and outlasts the frame, so
+     * extra corners must stop before it, not at the end of the buffer. */
+#ifdef CTR_RIGID
+    const unsigned haze_end=ctr_rigid_floor();
+#else
+    const unsigned haze_end=PICA_CORNERS;
+#endif
     menu_cutout=!views && !packed && !first_poly && t->width==256 &&
                 (!(clear&255) || (clear&255)==255);
     for (u32 i=first_poly; i<g->n_polys;) {
@@ -311,7 +319,7 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
             }
             if (haze && (light || scenery_haze) && ctr_haze_crosses(&sun,g,poly) &&
                 /* Keep room for every polygon that is still to come. */
-                used+2*CTR_HAZE_CUT+4*(g->n_polys-i)<=PICA_CORNERS &&
+                used+2*CTR_HAZE_CUT+4*(g->n_polys-i)<=haze_end &&
                 end+2*CTR_HAZE_CUT+6*(g->n_polys-i)<=PICA_VERTICES) {
                 const unsigned corners=ctr_haze_stage(&sun,g,poly,buffer,packed,&range,used,du,dv,
                                                       views==2,band==2,table);

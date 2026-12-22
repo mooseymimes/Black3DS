@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.1.0-rc.9
 
 **Fixed**
 
+- In a new game, scenery could turn into garbled shapes when you first went outside after the two opening battles. The port ran out of room for a large list of shapes and drew the wrong ones. It now reserves that room at startup.
+- On a New 3DS, shadows under characters could flicker, and a large dark triangle could flash across the room. Shadows and other small see-through shapes are now drawn in a way that avoids this.
 - Battlers, shadows and field sprites could turn into solid white shapes when the game ran short of memory, and stay that way. Old pictures and caches are now freed, and the picture is tried again.
 - Natures had no effect on stats. They now raise and lower stats as they should. Existing stats are corrected the next time the game recalculates them, such as at a level up.
 - Distance haze no longer covers the middle of nearby trees in the first town.
@@ -15,7 +17,7 @@
 
 **Good to know**
 
-- All of this has been checked in an emulator, not yet on a console.
+- The fixes for garbled scenery and flickering shadows were checked on a New 3DS. Most of the rest has only been checked in an emulator.
 - Going back to an older version after turning the summary editor on can reset your difficulty and Quality of Life settings.
 - Haze costs slightly more than before in places with many trees.
 

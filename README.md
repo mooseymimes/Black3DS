@@ -163,6 +163,8 @@ python3 -B ctr/system/texfast/test.py
 python3 -B ctr/system/soundfast/test.py
 python3 -B ctr/pica/test_battle_stage.py
 python3 -B ctr/pica/test_backdrop.py
+python3 -B ctr/pica/test_loose.py
+python3 -B ctr/system/gxfast/test_grow.py
 python3 -B ctr/wide/tests/run.py
 
 # Summary editor
