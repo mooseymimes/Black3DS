@@ -10,13 +10,28 @@ typedef struct {
      * growing either of the fixed-size range tables. */
     u32 archive:10, length:22;
 } CtrFieldRange;
+/* Only this FIFO has a 3 KiB length cap. Reuse the spare length bits
+ * for a ring of ranges in each bucket, oldest immediately after newest.
+ * This keeps both insertion and FIFO removal constant time. */
+typedef struct {
+    u32 size, start, offset;
+    u32 archive:10, length:12, next:10;
+} CtrSmallRange;
+_Static_assert(CTR_FIELD_MAX<4096 && CTR_FIELD_SLOTS<=1024,"field range bits");
 static struct {
-    CtrFieldRange range[CTR_FIELD_SLOTS];
+    CtrSmallRange range[CTR_FIELD_SLOTS];
+    u16 newest[256]; /* one based, zero for an empty bucket */
     u8 bytes[CTR_FIELD_BYTES];
     char prefix[80];
     u32 first, count, next, used, hits, served;
     int active;
 } ctr_field_reads;
+_Static_assert(sizeof ctr_field_reads<=96*1024,"field range budget");
+
+static u32 ctr_field_bucket(u32 id,u32 pos,u32 len)
+{
+    return ((pos+id*313u+len*13u)*2654435761u)>>24;
+}
 
 /* Party, summary and other full-screen menus unload the field without
  * starting a battle. Stop filling both field FIFOs until overlay 21 is
@@ -45,9 +60,11 @@ static int ctr_field_find(const OpenFile *o, size_t n, u32 pos, void *dst, u32 l
         ctr_field_reads.prefix[n-8]=0;
         ctr_field_reads.first=ctr_field_reads.count=0;
         ctr_field_reads.next=ctr_field_reads.used=0;
+        memset(ctr_field_reads.newest,0,sizeof ctr_field_reads.newest);
     }
-    for (u32 j=0, i=ctr_field_reads.first; j<ctr_field_reads.count; ++j) {
-        const CtrFieldRange *r=&ctr_field_reads.range[i];
+    const u32 last=ctr_field_reads.newest[ctr_field_bucket(id,pos,len)];
+    for (u32 i=last-1; last;) {
+        const CtrSmallRange *r=&ctr_field_reads.range[i];
         if (r->archive==id && r->start==pos && r->length==len && r->size==o->end) {
             u32 first=CTR_FIELD_BYTES-r->offset;
             if (first>len) first=len;
@@ -57,7 +74,8 @@ static int ctr_field_find(const OpenFile *o, size_t n, u32 pos, void *dst, u32 l
             ctr_field_reads.served+=len;
             return 1;
         }
-        if (++i==CTR_FIELD_SLOTS) i=0;
+        i=r->next;
+        if (i==last-1) break;
     }
     *request=(CtrFieldRange){o->end,pos,0,id,(u16)len};
     return 0;
@@ -69,7 +87,11 @@ static void ctr_field_keep(CtrFieldRange request, const void *src)
 {
     u32 n=request.length;
     while (ctr_field_reads.count==CTR_FIELD_SLOTS || ctr_field_reads.used+n>CTR_FIELD_BYTES) {
-        ctr_field_reads.used-=ctr_field_reads.range[ctr_field_reads.first].length;
+        const CtrSmallRange *old=&ctr_field_reads.range[ctr_field_reads.first];
+        u16 *last=&ctr_field_reads.newest[ctr_field_bucket(old->archive,old->start,old->length)];
+        if (*last==ctr_field_reads.first+1) *last=0;
+        else ctr_field_reads.range[*last-1].next=old->next;
+        ctr_field_reads.used-=old->length;
         if (++ctr_field_reads.first==CTR_FIELD_SLOTS) ctr_field_reads.first=0;
         --ctr_field_reads.count;
     }
@@ -80,7 +102,16 @@ static void ctr_field_keep(CtrFieldRange request, const void *src)
     if (n>first) memcpy(ctr_field_reads.bytes,(const u8 *)src+first,n-first);
     u32 i=ctr_field_reads.first+ctr_field_reads.count++;
     if (i>=CTR_FIELD_SLOTS) i-=CTR_FIELD_SLOTS;
-    ctr_field_reads.range[i]=request;
+    u16 *last=&ctr_field_reads.newest[ctr_field_bucket(request.archive,request.start,n)];
+    u32 next=i;
+    if (*last) {
+        CtrSmallRange *tail=&ctr_field_reads.range[*last-1];
+        next=tail->next;
+        tail->next=i;
+    }
+    ctr_field_reads.range[i]=(CtrSmallRange){request.size,request.start,request.offset,
+                                             request.archive,n,next};
+    *last=(u16)(i+1);
     ctr_field_reads.used+=n;
     ctr_field_reads.next+=n;
     if (ctr_field_reads.next>=CTR_FIELD_BYTES) ctr_field_reads.next-=CTR_FIELD_BYTES;

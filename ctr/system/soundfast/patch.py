@@ -66,6 +66,31 @@ static BwSndCommandWire *find_list(u32 data)""")
         path.write_text(text)
 
 
+def once(text, before, after):
+    if text.count(before) != 1:
+        raise ValueError("Unexpected Eidos sound source near " + before)
+    return text.replace(before, after)
+
+
+def sequencer(root):
+    seq, driver = root / "sdk/arm7/snd_seq.c", root / "sdk/arm7/snd_driver.c"
+    if seq.exists():
+        text = seq.read_text()
+        text = once(text, "static void channels_frame(void)\n",
+                    "extern void ctr_voice_keep(int) __attribute__((weak));\nstatic void channels_frame(void)\n")
+        text = once(text, "            bw_sndhw_start(c);\n            e->start = 0;",
+                    "            if (ctr_voice_keep) ctr_voice_keep(c);\n            bw_sndhw_start(c);\n            e->start = 0;")
+        seq.write_text(text)
+    if driver.exists():
+        text = driver.read_text()
+        text = once(text, "static void cmd_invalidate(const BwSndCommand *c)\n",
+                    "extern void ctr_voice_invalidate(uintptr_t, uintptr_t) __attribute__((weak));\n"
+                    "static void cmd_invalidate(const BwSndCommand *c)\n")
+        text = once(text, "    bw_sndseq_invalidate(kind, lo, hi);\n",
+                    "    bw_sndseq_invalidate(kind, lo, hi);\n    if (ctr_voice_invalidate) ctr_voice_invalidate(lo, hi);\n")
+        driver.write_text(text)
+
+
 def patch(root):
     control(root)
     file = root / "sdk/arm7/snd_hw.c"
@@ -78,7 +103,20 @@ def patch(root):
     source = source.replace(original, "static void ctr_mix_reference(s16 *out, u32 frames)")
     mixer = Path(__file__).with_name("mixer.inc").read_text()
     stage = Path(__file__).with_name("stage.inc").read_text()
+    # Tell the chip side when a channel is set up or started. Only the
+    # sequencer's own instruments may be decoded ahead (voices.inc).
+    hooks = '''static void ctr_voice_setup(int ch);
+static void ctr_voice_started(int ch);
+'''
+    source = once(source, "static Chan *chan(int ch)\n", hooks + "static Chan *chan(int ch)\n")
+    for name in ("int repeat, u32 pnt, u32 len,\n                        int volume, int shift, u32 timer, int pan)",
+                 "void bw_sndhw_setup_psg(int ch, int duty, int volume, int shift, u32 timer, int pan)"):
+        head = name + "\n{\n    Chan *c = chan(ch);\n    if (c == NULL)\n        return;\n"
+        source = once(source, head, head + "    ctr_voice_setup(ch);\n")
+    head = "    reset_state(c);\n    if (c->format == BW_SNDHW_FMT_PSG) {"
+    source = once(source, head, "    ctr_voice_started(ch);\n" + head)
     file.write_text(source + "\n" + mixer.replace('#include "stage.inc"', stage))
+    sequencer(root)
 
 
 if __name__ == "__main__":

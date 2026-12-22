@@ -15,11 +15,12 @@ void ctr_brook_overlay_stats(unsigned *hits, unsigned *bytes)
     ctr_brook_hits=ctr_brook_bytes=0;
 }
 
-/* Full-copy field, party and summary overlays. Keep immutable file bytes
- * only, before relocation and BSS, for up to 484576 bytes on demand.
+/* Field, party, Summary, Trainer Card and Xtransceiver. Keep immutable
+ * file bytes only, before relocation and BSS, for up to 553376 bytes.
  * The existing OvlFile owns them, so forget/override also frees them. */
 static const struct { u32 id, size; } ctr_field_images[] = {
-    {18,36160}, {20,17312}, {21,354304}, {230,6816}, {91,35648}, {131,34336}
+    {18,36160}, {20,17312}, {21,354304}, {230,6816},
+    {91,35648}, {131,34336}, {111,20928}, {110,42784}, {174,5088}
 };
 
 /* Only the game thread resolves overlay locations or updates OvlFile.
@@ -30,8 +31,18 @@ static struct {
     u32 id, size;
     char path[128];
     u8 *pending;
-} ctr_menu_images[] = {{.id=91,.size=35648}, {.id=131,.size=34336}};
+} ctr_menu_images[] = {
+    {.id=91,.size=35648}, {.id=131,.size=34336},
+    {.id=111,.size=20928}, {.id=110,.size=42784}, {.id=174,.size=5088}
+};
 static u8 ctr_menu_closed;
+
+static int ctr_menu_image_planned(u32 id)
+{
+    for (unsigned i=0;i<sizeof ctr_menu_images/sizeof *ctr_menu_images;++i)
+        if (ctr_menu_images[i].id==id && ctr_menu_images[i].path[0]) return 1;
+    return 0;
+}
 
 static u8 *ctr_menu_image_take(u32 id,const char *path)
 {
@@ -138,7 +149,10 @@ int ctr_copy_overlay(u32 id, u32 offset, u32 size, u8 *dst)
     OvlFile *f=&g_files[id];
     const int field=ctr_field_image(id,d);
     const int keep=field && !offset && size==d->ram_size && !f->tried && !f->bytes;
-    if (!d || d->ram_size < 32768u || f->tried || f->bytes) {
+    /* Complete reads of small planned images (Trainer Card and
+     * Xtransceiver) can also claim the worker's copy. */
+    if (!d || (d->ram_size < 32768u && !(keep && ctr_menu_image_planned(id))) ||
+        f->tried || f->bytes) {
         /* Keep translated images, injected data, small files and the four
          * warm battle images on the existing byte provider. */
         const void *src = bw_ovl_file_bytes(id, offset, size);
@@ -148,7 +162,7 @@ int ctr_copy_overlay(u32 id, u32 offset, u32 size, u8 *dst)
             ++ctr_brook_hits;
             ctr_brook_bytes+=size;
         } else if (keep && f->size==size) {
-            /* 20 and 230 already have an owned source buffer. */
+            /* Small field overlays already have an owned source buffer. */
             f->ctr_hold=CTR_HOLD_FIELD;
         }
         return 1;
@@ -163,7 +177,7 @@ int ctr_copy_overlay(u32 id, u32 offset, u32 size, u8 *dst)
              (d->compressed & 0x01000000u) ? "overlays_dec" : "overlays",
              (unsigned long)id);
     if (extract_path(path, sizeof(path), rel)) return 0;
-    if (keep && (id==91 || id==131)) {
+    if (keep) {
         u8 *copy=ctr_menu_image_take(id,path);
         if (copy) {
             memcpy(dst,copy,size);

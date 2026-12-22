@@ -1,28 +1,58 @@
-## Changes on main since v0.1.0-rc.6
+# Changelog
 
-- SD performance logging is now opt-in. A normal launch preserves any previous `boot.log`, including when `fps30` is present. Use `timings` for a local log or the Homebrew Launcher netloader for Wi-Fi profiling. See the [launch options](README.md#install-and-play).
-- The Old 3DS and original 2DS default to a 30 FPS field target. Game logic still targets 60 updates per second. Smooth Battles can adjust the display rate during sustained slowdowns.
-- The PICA200 now draws more menu layers directly. Party and Summary reuse unchanged graphics and preload data for transitions. Field and battle rendering reuse more geometry.
-- The Difficulty menu adds Auto-Run, Instant Text, Quick EXP Messages and Smooth Battles under Quality of Life.
+## v0.1.0-rc.8
 
-Build locally with your own inputs. Existing installations with matching game data can replace just `/3ds/Black3DS/Black3DS.3dsx`. Keep your saves and settings in place.
+**Fixed**
 
-## Black3DS Save Cards · v0.1.0-rc.6
+- Some battles got stuck so that only the opponent moved, until you restarted the game. The port kept a list of eight battlers and never cleared it, so after enough different battles the opponent took your slot.
+- Building interiors near a wall no longer drop to the slower 4:3 view.
+- Sunlight in the first town now reaches the left edge of the wide screen.
 
-This source-only update fixes two ways that loading graphics could write to an invalid address. One affected small texture fragments at a video memory boundary. The other affected graphics loads when direct memory access (DMA) was disabled. Both now copy data to the correct video memory pages.
+**Faster on the Old 3DS**
 
-It includes the [Trainer Card and menu fixes from rc.5](https://github.com/mooseymimes/Black3DS/releases/tag/v0.1.0-rc.5), the Pokémon Summary fix, all Hard AI difficulty levels and Party EXP Share.
+- The party, summary, bag, Pokédex and options screens now target 60 fps instead of 30. They only redraw what changed.
+- Outdoor scenery stays in GPU memory instead of being rebuilt by the CPU every frame.
+- The 3DS sound chip now plays most notes. In the field this cut the time spent on sound by more than half. It sounds very close to the old mixer but not identical.
+- The title screen is drawn by the GPU. It went from about 11 fps to about 25.
+- The game no longer waits for the GPU to finish each frame.
+- Changing rooms reads less from the SD card, and textures load faster.
 
-### Update from rc.3, rc.4 or rc.5
+**Added**
 
-1. Download **Black3DS-Cards-v0.1.0-rc.6-source.zip** and follow the [local build instructions](https://github.com/mooseymimes/Black3DS/blob/v0.1.0-rc.6/README.md#build-locally). Supply your own unmodified English cartridge dump, the pinned Eidos checkout, compatible Aletheia sources and the Linux or WSL toolchain.
-2. Back up the entire `/3ds/Black3DS/saves/` folder, including `trades/`.
-3. With matching game data, replace only `/3ds/Black3DS/Black3DS.3dsx` with the executable from your local build. Keep your existing saves and settings.
+- `menus30`, `oldscenery` and `oldsound` [option files](README.md#option-files), in case the new code causes trouble.
 
-### Verification
+**Good to know**
 
-Regression tests reproduced both invalid writes on rc.5 and passed on rc.6. They also checked 3,032 callback entries across 17 game modules.
+- The menu speed and the battle fix have only been checked in an emulator. The battle bug was forced to happen there, not reached by normal play.
+- Changing rooms and starting a battle can still cause a hitch.
 
-The ARM11 build passed 14 Azahar replays covering PC storage, evolution, move learning, Day Care, shopping, Pokédex entries and search, the Hall of Fame and battle transitions with stereo on and off. The tests used disposable saves and shortcuts to reach those screens, skipping the intervening story events.
+## v0.1.0-rc.7
 
-Neither write has been linked to a specific crash on hardware. HOME suspend and resume passed simulated tests only. The HOME Menu and battle horizon still need hardware confirmation. Save before trying HOME.
+- `boot.log` is no longer written unless you add a `timings` file.
+- The Old 3DS targets 30 fps in the field by default.
+- More menus are drawn by the GPU.
+- Added Auto-Run, Instant Text, Quick EXP Messages and Smooth Battles.
+
+## v0.1.0-rc.6
+
+- Fixed two bugs where loading graphics could write to the wrong memory.
+
+## v0.1.0-rc.5
+
+- Fixed a Trainer Card crash and wrong menu graphics.
+
+## v0.1.0-rc.4
+
+- Fixed a crash when opening a party member's summary.
+
+## v0.1.0-rc.3
+
+- Added Party EXP Share and improved the battle AI.
+
+## v0.1.0-rc.2
+
+- Weather and battle effects now fill the wide screen.
+
+## v0.1.0-rc.1
+
+- First release.

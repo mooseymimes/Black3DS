@@ -53,6 +53,50 @@ static inline void ctr_project_sort(CtrProjected *out, const G3dVertex *v)
     }
 }
 
+/* A translated, relit or retextured shape can retain the same projected
+ * sort key. Only X, Y and the positive W denominator affect projection.
+ * Validate all three on every reuse; the index selects a bucket only.
+ * W=4096 is cheaper to project directly than to cache. */
+typedef struct { s32 x,y,w,top,left; } CtrSortPoint;
+#ifdef CTR_SORT_TEST
+unsigned ctr_sort_projections,ctr_sort_orders,ctr_sort_merges;
+#endif
+static inline void ctr_sort_point(CtrProjected *out,const G3dVertex *v,u32 id)
+{
+    static CtrSortPoint point[256];
+    if (v->w==4096 || !CTR_PRISM_ACTIVE) {
+        ctr_project_sort(out,v);
+        return;
+    }
+    const s32 w=v->w>0 ? v->w : 1;
+    CtrSortPoint *p=point+(id&255);
+    if (p->w==w && p->x==v->x && p->y==v->y) {
+        out->y=p->top;
+        out->x=p->left;
+#ifdef CTR_SORT_TEST
+        ++ctr_sort_projections;
+#endif
+        return;
+    }
+    ctr_project_sort(out,v);
+    *p=(CtrSortPoint){v->x,v->y,w,out->y,out->x};
+}
+
+/* The last permutation is a bijection over the translucent subsequence.
+ * Comparing its neighbours with this frame's full keys, including the
+ * submission index for ties, proves it is still the exact stable sort.
+ * No material, index pointer or depth from the old draw is consumed. */
+static inline int ctr_sort_matches(const SortKey *order,const SortKey *keys,u32 n)
+{
+    const SortKey *prev=keys+order[0].index;
+    for (u32 i=1;i<n;++i) {
+        const SortKey *cur=keys+order[i].index;
+        if (key_before(cur,prev)) return 0;
+        prev=cur;
+    }
+    return 1;
+}
+
 /* Strips share two vertices with the following polygon. This tiny table
  * lives for a single sort and compares the full vertex index on every hit. */
 static int ctr_polygon_keys(const G3dGeom *g, const CtrSavedPoly *saved,
@@ -67,7 +111,7 @@ static int ctr_polygon_keys(const G3dGeom *g, const CtrSavedPoly *saved,
             u32 idx = g->idx[p->first + j];
             CtrProjected *v = &recent[idx & 7u];
             if (v->tag != idx + 1) {
-                ctr_project_sort(v, &g->verts[idx]);
+                ctr_sort_point(v,&g->verts[idx],idx);
                 v->tag = idx + 1;
             }
             if (v->y < ymin || (v->y == ymin && v->x < xmin)) {
@@ -88,7 +132,7 @@ void g3d_geom_sort(G3dGeom *g, int manual)
     /* One geometry stream on 3DS. Grow only for translucent polygons.
      * Until allocation succeeds nothing in the submitted list is moved. */
     static CtrSavedPoly *saved;
-    static u32 capacity;
+    static u32 capacity,last_count,bank;
     if (!g || g->n_polys < 2) return;
     G3dPoly *poly = g->polys;
     u32 n = 0;
@@ -105,6 +149,7 @@ void g3d_geom_sort(G3dGeom *g, int manual)
             if (!ptr) return;
             saved = ptr;
             capacity = cap;
+            last_count = 0;
         }
         saved[n].polygon = poly[i];
         saved[n++].ordinal = i;
@@ -123,13 +168,29 @@ void g3d_geom_sort(G3dGeom *g, int manual)
                 memmove(poly + begin - (i+1), poly + begin, (end-begin) * sizeof(*poly));
         }
     }
-    SortKey *keys = (SortKey *)(saved + capacity);
+    /* The existing merge workspace holds two key arrays. Keep the
+     * previous result in one bank while constructing the next in the
+     * other. Growing the workspace invalidates both offsets. */
+    SortKey *base=(SortKey *)(saved+capacity);
+    SortKey *order=base+(bank ? capacity : 0);
+    SortKey *keys=base+(bank ? 0 : capacity);
     if (manual || n == 1 || ctr_polygon_keys(g, saved, keys, n)) {
         if (moved)
             for (u32 i = 0; i < n; ++i) poly[split+i] = saved[i].polygon;
         return;
     }
-    sort_keys(keys, keys + capacity, n);
+    if (!CTR_PRISM_ACTIVE || n!=last_count || !ctr_sort_matches(order,keys,n)) {
+        sort_keys(keys,order,n);
+        bank^=1;
+        last_count=n;
+        order=keys;
+#ifdef CTR_SORT_TEST
+        ++ctr_sort_merges;
+#endif
+    }
+#ifdef CTR_SORT_TEST
+    else ++ctr_sort_orders;
+#endif
     for (u32 i = 0; i < n; ++i)
-        poly[split+i] = saved[keys[i].index].polygon;
+        poly[split+i] = saved[order[i].index].polygon;
 }

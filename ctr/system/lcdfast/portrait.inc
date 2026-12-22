@@ -9,19 +9,20 @@ static int ctr_portrait_tiles(const Engine *e, u32 n, u16 cnt, const u8 *ext,
     G2dAffine m;
     s32 rx, ry;
     if ((cnt >> 14) != 1u || (!ext && !ctr_trainer_layout(e,n,cnt))) return 0;
+    /* The affine sampler can borrow the identity path's palette space. */
+    u32 colors[16*256], ready = 0;
     read_affine(e, n, &m, &rx, &ry);
     if (m.pa != 256 || m.pd != 256 || m.pb || m.pc || rx || ry)
-        return !ext && ctr_trainer_affine(e,n,cnt,px,mm,m,rx,ry);
+        return !ext && ctr_trainer_affine(e,n,cnt,px,mm,m,rx,ry,colors);
 
     const u8 *map = e->bgv + screen_base(e, cnt);
-    u32 colors[16][256], ready = 0;
     for (u32 y = 0; y < SCREEN_H; y += 8) {
         for (u32 x = 0; x < SCREEN_W; x += 8) {
             u32 entry = bw_rd16(map);
             map += 2;
             u32 bank = ext ? G2D_SCR_PAL(entry) : 0;
             const u8 *pal = ext ? ext + bank * 512 : e->bg_pal_raw;
-            u32 *lut = colors[bank];
+            u32 *lut = colors + bank*256;
             if (!(ready & (1u << bank))) {
                 ready |= 1u << bank;
                 lut[0] = 0;

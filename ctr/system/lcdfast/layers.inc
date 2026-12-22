@@ -5,6 +5,7 @@ typedef struct {
     u16 map[4096];
     u8 tiles[1024*32], index[SCREEN_PX];
     u32 size, count, dirty;
+    u32 columns[24]; /* visible 8x8 tiles in each edited band */
     s32 x, y;
     int valid;
 } CtrTextPlane;
@@ -16,7 +17,7 @@ static CtrTextPlane ctr_planes[4];
 /* A tile can be used in many rows, in either orientation. Check only
  * visible entries and all 32 bytes of each referenced character. The
  * regular HW text maps wrap at powers of two in VRAM screen order. */
-static unsigned ctr_plane_edits(const CtrTextPlane *cache,const G2dBgLayer *bg)
+static unsigned ctr_plane_edits(CtrTextPlane *cache,const G2dBgLayer *bg)
 {
     const G2dNscr *map=bg->nscr;
     unsigned w,h;
@@ -35,7 +36,12 @@ static unsigned ctr_plane_edits(const CtrTextPlane *cache,const G2dBgLayer *bg)
             if (entry!=cache->map[pos] ||
                 memcmp(cache->tiles+off,bg->ncgr->tile_data+off,32)) {
                 edits|=1u<<row;
-                break;
+                /* A character starting between screen tiles can affect
+                 * two columns and two rows, including both wrap seams. */
+                u32 bits=col<32 ? 1u<<col : 0;
+                if (col && (bg->hofs&7)) bits|=1u<<(col-1);
+                if (row<24) cache->columns[row]|=bits;
+                if (row && (bg->vofs&7)) cache->columns[row-1]|=bits;
             }
         }
     }
@@ -53,6 +59,7 @@ static const u8 *ctr_plane_indices(CtrTextPlane *cache, const G2dBgLayer *bg)
                        !memcmp(cache->tiles,tiles,sizeof cache->tiles);
         if (cache->x==bg->hofs && cache->y==bg->vofs) {
             if (same) return cache->index;
+            memset(cache->columns,0,sizeof cache->columns);
             edits=ctr_plane_edits(cache,bg);
         } else if (same && bg->wrap && bg->screen_size==G2D_BG_SIZE_256x256) {
             /* A 256-wide map covers one complete horizontal period.
@@ -79,6 +86,7 @@ static const u8 *ctr_plane_indices(CtrTextPlane *cache, const G2dBgLayer *bg)
     }
     /* Accumulate until a menu consumes the plane. Other render paths
      * may use the same cache while the menu is closed. */
+    if (edits==~0u) memset(cache->columns,0xff,sizeof cache->columns);
     cache->dirty|=edits;
     cache->count=map->count;
     cache->size=bg->screen_size;

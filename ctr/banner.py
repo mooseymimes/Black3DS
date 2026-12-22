@@ -41,6 +41,6 @@ def resource(size):
 
 title = {'lab': 'Black3DS - Battle Lab', 'cards': 'Black3DS - Save Cards'}.get(
     os.environ.get('ATLAS_VARIANT'), 'Black3DS')
-subprocess.run(['smdhtool', '--create', title, 'Pokémon Black Version',
+subprocess.run(['smdhtool', '--create', title, 'Unofficial Nintendo 3DS port',
                 'Black3DS / Eidos', resource(48), build / 'Black3DS.smdh',
                 resource(24)], check=True)

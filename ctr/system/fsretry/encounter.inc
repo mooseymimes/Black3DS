@@ -6,6 +6,8 @@ enum { CTR_STREAM_OPEN=1, CTR_STREAM_HEADER, CTR_STREAM_DATA };
 
 void ctr_prefetch_overlay(u32 id)
 {
+    if (id==21) ctr_idle_archives(14);
+    else if (id==93 || id==73 || (id>=75 && id<=81)) ctr_idle_archives(4);
     if (id==21) ctr_field_reads.active=1;
     if (id==93 || id==73 || (id>=75 && id<=81)) ctr_field_reads.active=0;
     if (id == 73 || (id >= 75 && id <= 81)) {

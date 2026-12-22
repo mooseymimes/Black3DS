@@ -16,7 +16,16 @@ static inline void ctr_quad_indices(u16 *dst,unsigned base,unsigned count)
 }
 #endif
 typedef struct { s32 x,y,z,w,s,t; u8 r,g,b,perspective; } CtrRawVertex;
-_Static_assert(sizeof(CtrRawVertex)<=sizeof(PicaVertex) &&
+#ifdef CTR_QUAD_STREAM
+typedef struct CtrBattleSpan CtrBattleSpan;
+typedef struct {
+    G3dVertex src[4];
+    unsigned epoch,base,index,flags;
+    float du,dv,shift;
+    int ready;
+} CtrSpriteQuad;
+#endif
+_Static_assert(sizeof(CtrRawVertex)<=sizeof(PicaMonoVertex) &&
                offsetof(G3dVertex,ctr_perspective)-offsetof(G3dVertex,x)==27,
                "raw GX vertex layout");
 typedef struct {
@@ -26,14 +35,22 @@ typedef struct {
 #ifdef CTR_QUAD_STREAM
     u16 *elements;
     unsigned base;
+    CtrBattleSpan *retained;
 #endif
     float shift;
+#ifdef CTR_QUAD_STREAM
+    CtrSpriteQuad *cell;
+#endif
 } CtrLateSpan;
 static struct {
     CtrLateSpan spans[128];
     unsigned n,total;
     int active;
 } ctr_late;
+
+#ifdef CTR_QUAD_STREAM
+#include "pica/battle_vertices.inc"
+#endif
 
 static void ctr_late_clear(void)
 {
@@ -51,7 +68,7 @@ static int ctr_late_copy(PicaVertex *out,const G3dVertex *v,const u16 *order,
     ctr_late.total+=count;
     if (ctr_collect) ctr_late_queued+=count;
     for (unsigned i=0;i<count;++i)
-        memcpy(out+i,(const u8 *)&v[order[i]]+offsetof(G3dVertex,x),sizeof(CtrRawVertex));
+        memcpy(pica_at(out,i),(const u8 *)&v[order[i]]+offsetof(G3dVertex,x),sizeof(CtrRawVertex));
     return 1;
 }
 
@@ -66,16 +83,29 @@ static void ctr_late_finish(void)
         }
 #endif
         PicaVertex *out=s->dest;
-        for (unsigned i=0;i<s->count;++i,++out) {
+        for (unsigned i=0;i<s->count;++i) {
             CtrRawVertex v;
-            memcpy(&v,out,sizeof v);
-            *out=(PicaVertex){v.x*(1.f/4096),v.y*(1.f/4096),
+#ifdef CTR_QUAD_STREAM
+            if (s->retained) v=ctr_battle_vertices.point[s->retained->base+i];
+            else if (s->cell) {
+                const unsigned flip=(s->cell->flags>>8)&1;
+                const G3dVertex *src=s->cell->src+(i^((i&2) ? flip : 0));
+                memcpy(&v,&src->x,sizeof v);
+            }
+            else
+#endif
+                memcpy(&v,pica_at(out,i),sizeof v);
+            pica_store(out,i,(PicaVertex){v.x*(1.f/4096),v.y*(1.f/4096),
                              ((float)v.z-(float)v.w)*(1.f/8192),v.w*(1.f/4096),
                              v.s*s->du,1.f-v.t*s->dv,
                              s->shift ? s->shift*(v.w*(1.f/4096)) :
                              s->stereo && v.perspective==1 && v.w>0 ? 1.f : 0.f,
-                             v.r,v.g,v.b,s->alpha};
+                             v.r,v.g,v.b,s->alpha});
         }
+#ifdef CTR_QUAD_STREAM
+        if (s->retained) s->retained->ready=1;
+        if (s->cell) s->cell->ready=1;
+#endif
     }
     if (ctr_collect) ctr_late_done+=ctr_late.total;
     ctr_late.n=ctr_late.total=0;

@@ -11,20 +11,57 @@
 .fvec texOffset
 .bool resident
 .bool widePose
+.bool perspectiveDepth
+.bool mono
+.bool scenic
 .constf scale(0.000244140625, 0.000244140625, 0.0001220703125, 0.000244140625)
-.constf bounds(0.01875, 0.0, 0.0, 0.0)
+.constf bounds(0.01875, 0.0, 1.0, 0.0)
 .constf norm(0.00392156862745, 0.00392156862745, 0.00392156862745, 0.0322580645161)
 .proc main
+    ifu scenic
+        ; Static scenery in 16-bit object coordinates, with V0.W=1. The four
+        ; rows are the complete clip transform with Z already (Z-W)/2.
+        dp4 r3.x, pose[0], v0
+        dp4 r3.y, pose[1], v0
+        dp4 r3.z, pose[2], v0
+        dp4 r3.w, pose[3], v0
+        mul r3.x, eye.xxxx, r3.xxxx
+        ifu widePose
+            ; The same limits and pivot as every other perspective draw.
+            mul r2.xyz, limits, r3.wwww
+            add r1.x, eye.zzzz, -r3.wwww
+            add r1.y, limits.wwww, -r2.zzzz
+            min r1.x, r1.xxxx, r1.yyyy
+            mul r1.x, eye.wwww, r1.xxxx
+            max r1.x, r2.xxxx, r1.xxxx
+            min r1.x, r2.yyyy, r1.xxxx
+            slt r0.w, bounds.yyyy, r3.wwww
+            mul r1.x, r1.xxxx, r0.wwww
+            add r3.x, r3.xxxx, r1.xxxx
+        .end
+        mul r5, pose[4].xyyy, v1
+        add r5, pose[4].zwww, r5
+    .else
     ifu resident
         ; Each object-space vertex selects three raw GX rows.
         ; Z-W is constant for the batch. Round down before rescaling.
-        mova a0.x, v1.zzzz
+        mov r4, v0
+        ifu mono
+            mov r0.x, v0.wwww
+            mov r4.w, bounds.zzzz
+        .else
+            mov r0.x, v1.zzzz
+        .end
+        mova a0.x, r0.xxxx
         mov r3.z, fixedDepth.xxxx
-        dp4 r3.x, pose[a0.x+0], v0
-        dp4 r3.y, pose[a0.x+1], v0
-        dp4 r3.w, pose[a0.x+2], v0
+        dp4 r3.x, pose[a0.x+0], r4
+        dp4 r3.y, pose[a0.x+1], r4
+        dp4 r3.w, pose[a0.x+2], r4
         flr r3, r3
         mul r3, scale, r3
+        ifu mono
+            mul r3.x, eye.xxxx, r3.xxxx
+        .end
         ifu widePose
             ; v1.z is a bone offset, not the ordinary stereo selector.
             ; Apply the same limit and pivot curve to perspective meshes.
@@ -46,27 +83,41 @@
         ; Translate all four clip coordinates before the W-dependent
         ; parallax and clamps. Ordinary geometry and LCD quads use zero.
         add r3, translation, v0
-        mov r0, r3
-        mov r0.y, v1.z
-        mov r0.z, bounds.y
-        dp3 r0.x, eye, r0
-        ; Apply extra distance beyond the battle pivot before the eye sign.
-        mul r2.xyz, limits, r3.wwww
-        add r1.x, eye.zzzz, -r3.wwww
-        add r1.y, limits.wwww, -r2.zzzz
-        min r1.x, r1.xxxx, r1.yyyy
-        mul r1.x, eye.wwww, r1.xxxx
-        max r1.x, r2.xxxx, r1.xxxx
-        min r1.x, r2.yyyy, r1.xxxx
-        ; v1.z is zero for orthographic UI and for vertices behind the camera.
-        mul r1.x, r1.xxxx, v1.zzzz
-        add r3.x, r0.xxxx, r1.xxxx
+        ifu mono
+            ; No per-vertex eye selector or parallax in single-eye views.
+            mul r3.x, eye.xxxx, r3.xxxx
+        .else
+            mov r0, r3
+            mov r0.y, v1.z
+            mov r0.z, bounds.y
+            dp3 r0.x, eye, r0
+            ; LCD quads never have a parallax term. A stereo billboard
+            ; already carries its full signed offset in the dot product.
+            ifu perspectiveDepth
+                ; Apply extra distance beyond the battle pivot before the eye sign.
+                mul r2.xyz, limits, r3.wwww
+                add r1.x, eye.zzzz, -r3.wwww
+                add r1.y, limits.wwww, -r2.zzzz
+                min r1.x, r1.xxxx, r1.yyyy
+                mul r1.x, eye.wwww, r1.xxxx
+                max r1.x, r2.xxxx, r1.xxxx
+                min r1.x, r2.yyyy, r1.xxxx
+                ; v1.z is zero for orthographic UI and for vertices behind the camera.
+                mul r1.x, r1.xxxx, v1.zzzz
+                add r3.x, r0.xxxx, r1.xxxx
+            .else
+                mov r3.x, r0.xxxx
+            .end
+        .end
+    .end
+    ; The same fixed-point scroll applies to the diffuse and bump maps.
+    add r5, texOffset, v1
     .end
     mov outpos, r3
     ; The same fixed-point scroll applies to the diffuse and bump maps.
     ; All other surfaces, LCD quads and capture draws use a zero offset.
-    add outtc0, texOffset, v1
-    add outtc1, texOffset, v1
+    mov outtc0, r5
+    mov outtc1, r5
     mul outclr, norm, v2
     end
 .end

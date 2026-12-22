@@ -2,6 +2,7 @@
  * the Eidos frame thread. NDSP only consumes completed PCM buffers. */
 #include "present.h"
 #include "../telemetry.h"
+#include "../system/soundfast/voices.h"
 #include "../system/crest.h"
 #include "../system/cadence.h"
 #include "../system/sprint.h"
@@ -23,6 +24,9 @@ extern int bw_overlay_is_loaded(unsigned id);
 #define FRAME_TICKS (560190ull * 8)
 #define WIDE_COMBO (KEY_L | KEY_R | KEY_X)
 #define EXIT_COMBO (KEY_START | KEY_SELECT)
+/* Test builds compare both scenery renderers in place. */
+#define SCENERY_COMBO (KEY_L | KEY_R | KEY_Y)
+#define SOUND_COMBO (KEY_L | KEY_R | KEY_B)
 
 /* The source is reused by Eidos, so addresses alone cannot tell us when
  * pixels changed. Track which physical backbuffers contain this image. */
@@ -221,6 +225,29 @@ static bool home_resume(void)
 }
 #endif
 
+/* The Trainer Card badge view mixes GX and OBJ on the touch screen.
+ * On hardware its first composite can stay black. Keep both sides on
+ * the ordinary compositor and lower framebuffer path, even during a
+ * handoff between the badge view (110) and profile (111). */
+static bool paired_menu_overlay(void)
+{
+    if (bw_overlay_is_loaded(110) || bw_overlay_is_loaded(111)) return false;
+    return bw_overlay_is_loaded(91) || bw_overlay_is_loaded(131) ||
+           bw_overlay_is_loaded(70) || bw_overlay_is_loaded(67) ||
+           bw_overlay_is_loaded(211) || bw_overlay_is_loaded(174);
+}
+
+/* The field draws a new view on every other update. The menus drawn by the
+ * GPU leave most of an update free, so show each one, as in battle. A file
+ * named menus30 keeps the old pace. */
+static bool menu_pace(void)
+{
+    static int allowed=-1;
+    if (!paired_menu_overlay()) return false;
+    if (allowed<0) allowed=!file_switch("menus30");
+    return allowed;
+}
+
 int ctr_present_poll(CtrInput *input)
 {
     cached_lower = NULL;
@@ -275,7 +302,7 @@ int ctr_present_poll(CtrInput *input)
     if (deadline) {
         u64 before = svcGetSystemTick();
         u64 wake=deadline;
-        if (CTR_CADENCE_ACTIVE && diag.half_rate && (!diag.battle || cadence.paired))
+        if (CTR_CADENCE_ACTIVE && diag.half_rate && (!cadence.full || cadence.paired))
             wake=cadence_wake(before,deadline,skipped);
 #ifdef __3DS__
         /* Let the streaming code use at most one chunk of genuine slack.
@@ -294,6 +321,9 @@ int ctr_present_poll(CtrInput *input)
     u32 keys = hidKeysHeld();
     u64 now = svcGetSystemTick();
     *input = (CtrInput){0};
+#if defined(__3DS__) && defined(__arm__)
+    if (ctr_netlaunch && !(diag.frame&31u)) ctr_link_tick();
+#endif
     diag_tick(now);
 #ifdef CTR_BENCHMARK
     if (diag.frame>8400) {
@@ -317,6 +347,9 @@ int ctr_present_poll(CtrInput *input)
 #endif
     }
 
+    const bool full=battle || menu_pace();
+    const bool pace_change=full != cadence.full;
+
     /* Keep the game's L+R+Start+Select soft reset available. */
     if ((keys & (EXIT_COMBO | KEY_L | KEY_R)) == EXIT_COMBO) {
         if (!exit_since) exit_since = now;
@@ -331,6 +364,29 @@ int ctr_present_poll(CtrInput *input)
     }
     if (!(keys & WIDE_COMBO)) wide_latched = false;
     if (wide_latched) keys &= ~WIDE_COMBO;
+#ifdef __3DS__
+    static bool scenery_latched;
+    if ((keys & SCENERY_COMBO) == SCENERY_COMBO) {
+        if (!scenery_latched) {
+            pica_object_mode = !pica_object_mode;
+            ctr_async = ctr_title_fast = ctr_rooms = pica_object_mode;
+            ctr_event("scenery renderer", pica_object_mode, diag.frame);
+        }
+        scenery_latched = true;
+    }
+    if (!(keys & SCENERY_COMBO)) scenery_latched = false;
+    if (scenery_latched) keys &= ~SCENERY_COMBO;
+    static bool sound_latched;
+    if ((keys & SOUND_COMBO) == SOUND_COMBO) {
+        if (!sound_latched) {
+            ctr_voice_mode = !ctr_voice_mode;
+            ctr_event("sound chip", ctr_voice_mode, diag.frame);
+        }
+        sound_latched = true;
+    }
+    if (!(keys & SOUND_COMBO)) sound_latched = false;
+    if (sound_latched) keys &= ~SOUND_COMBO;
+#endif
 
     /* The low twelve bits are already in DS PAD order. The Circle Pad
      * uses the same directional order, starting at bit 28 instead of 4. */
@@ -357,11 +413,11 @@ int ctr_present_poll(CtrInput *input)
      * tick. Skip at most two presentations even if a scene is badly behind. */
     if (CTR_CADENCE_ACTIVE && diag.measure && diag.frame%300==1) now=svcGetSystemTick();
     const bool reset_clock=!deadline || now > deadline + 12 * FRAME_TICKS;
-    if (reset_clock || transition) {
+    if (reset_clock || transition || pace_change) {
 #if defined(__3DS__) && !defined(CTR_BENCHMARK)
-        cadence_scene(battle,ctr_qol_battle());
+        cadence_scene(full,!battle || ctr_qol_battle());
 #else
-        cadence_scene(battle,false);
+        cadence_scene(full,false);
 #endif
     }
     if (reset_clock) {
@@ -380,7 +436,7 @@ int ctr_present_poll(CtrInput *input)
         cadence.lead=cadence.draw_start=0;
         input->skip=false;
     } else if (CTR_CADENCE_ACTIVE)
-        input->skip=cadence_skip(now,deadline,skipped,battle);
+        input->skip=cadence_skip(now,deadline,skipped,full);
     else
         input->skip = !diag.due && skipped < 2 &&
             ((diag.half_rate && !battle && !skipped) || now >= deadline + FRAME_TICKS);
@@ -463,6 +519,7 @@ static void home_transition(APT_HookType type, void *arg)
     /* Re-park any streams already restored if HOME is pressed during
      * an SD retry. Already detached slots are skipped by ctr_home_park. */
     if (type == APTHOOK_ONSUSPEND) {
+        gx_lcd_settle();
         unsigned idle, other;
         unsigned live = ctr_home_park(&idle, &other);
         home_suspended = true;
@@ -544,6 +601,7 @@ int ctr_prism_buffers(unsigned views,void **left,void **right)
     if (title_panel_visible()) return 0;
 #endif
     extern unsigned eidos3ds_depth;
+    gx_lcd_settle();
     if (!CTR_PRISM_ACTIVE || lcd_queued || retry_views || ctr_wants_pixels() ||
         (views!=1 && !(views==2 && eidos3ds_depth)) ||
         gspIsPresentPending(GSP_SCREEN_TOP)) return 0;
@@ -574,9 +632,7 @@ int ctr_menu_allowed(void)
 #ifdef CTR_LAB
         title_panel_visible() ||
 #endif
-        !(bw_overlay_is_loaded(91) || bw_overlay_is_loaded(131) ||
-          bw_overlay_is_loaded(70) || bw_overlay_is_loaded(110) ||
-          bw_overlay_is_loaded(67) || bw_overlay_is_loaded(211))) return 0;
+        !paired_menu_overlay()) return 0;
     if (gx_enabled<0) gx_enabled=!file_switch("cpulcd");
     static int layers=-1;
     if (layers<0) layers=!file_switch("cpulayers");
@@ -585,6 +641,7 @@ int ctr_menu_allowed(void)
 
 int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
 {
+    gx_lcd_settle();
     wait_screen(GSP_SCREEN_TOP,GSPGPU_EVENT_VBlank0);
     wait_screen(GSP_SCREEN_BOTTOM,GSPGPU_EVENT_VBlank1);
     gfxSet3D(false);
@@ -601,10 +658,50 @@ int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
         ctr_layers_drawn[2]+=p[i].uploads;
         ctr_layers_drawn[3]+=!p[i].uploads;
         ctr_layers_drawn[4]+=1+2*p[i].dual+p[i].rolling+p[i].objects+p[i].gx;
+        ctr_layers_drawn[5]+=p[i].flushed_tiles;
+        ctr_layers_drawn[6]+=p[i].flush_calls;
+        ctr_layers_drawn[7]+=p[i].sprite_only;
+        ctr_layers_drawn[8]+=!!p[i].master;
     }
     return 1;
 }
 #endif
+
+/* The title draws both LCDs from textures, in the scene's own GPU frame
+ * when both buffers are free by then. */
+int ctr_title_allowed(void)
+{
+#ifdef CTR_LAB
+    if (title_panel_visible()) return 0;
+#endif
+    if (gx_enabled<0) gx_enabled=!file_switch("cpulcd");
+    return gx_enabled && CTR_PRISM_ACTIVE && !lcd_queued && !retry_views && !page.idle &&
+           !diag.due && (!diag.enabled || diag.content);
+}
+
+int ctr_title_buffers(void **top,void **bottom,int wait)
+{
+    gx_lcd_settle();
+    if (wait) {
+        wait_screen(GSP_SCREEN_TOP,GSPGPU_EVENT_VBlank0);
+        wait_screen(GSP_SCREEN_BOTTOM,GSPGPU_EVENT_VBlank1);
+    } else if (gspIsPresentPending(GSP_SCREEN_TOP) || gspIsPresentPending(GSP_SCREEN_BOTTOM))
+        return 0;
+    gfxSet3D(false);
+    *top=gfxGetFramebuffer(GFX_TOP,GFX_LEFT,NULL,NULL);
+    *bottom=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,NULL,NULL);
+    return *top && *bottom;
+}
+
+unsigned ctr_title_frames;
+void ctr_title_queued(void)
+{
+    lcd_queued=layers_queued=true;
+    ctr_reset_bands();
+    lower_valid[0]=lower_valid[1]=NULL;
+    lower_misses=matched_version=0;
+    if (ctr_collect) ++ctr_title_frames;
+}
 
 /* Called after reading the new capture, before packing it into VRAM.
  * A NULL source permits only the previous GPU image. If it is missing,
@@ -615,6 +712,7 @@ int ctr_present_queue_history(void)
     if (title_panel_visible()) return 0;
 #endif
     if (gx_enabled<0) gx_enabled=!file_switch("cpulcd");
+    gx_lcd_settle();
     if (!gx_enabled || diag.due || (diag.enabled && !diag.content) || lcd_queued ||
         gspIsPresentPending(GSP_SCREEN_TOP))
         return 0;
@@ -629,6 +727,7 @@ int ctr_present_queue_history(void)
  * its previous swap or the scene draw is still in flight. */
 static void try_view(void)
 {
+    gx_lcd_settle();
     if (gspIsPresentPending(GSP_SCREEN_TOP)) return;
     const bool stereo = retry_views == 2;
     gfxSet3D(stereo);
@@ -656,8 +755,34 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
     /* Don't overwrite a front buffer until GSP has latched our last swap.
      * The rest of the game can run while the swap is pending. */
 #ifdef __3DS__
-    retry_views=0;
+    gx_lcd_settle();
     if (ctr_encounter_view(top,&left,&right) && ctr_collect) ++ctr_encounter_frames;
+    /* When neither the early transfer nor an audio retry could submit
+     * the top image, use the last chance before blocking on that draw.
+     * The bottom buffer is independent, but must already be latched.
+     * Keep capture, paired LCDs, native panels and title on their paths. */
+    u32 *prepared=NULL;
+    if (retry_views && !lcd_queued && !page.idle && !ctr_wants_pixels()
+#ifdef CTR_LAB
+        && !title_panel_visible()
+#endif
+        && CTR_PRISM_ACTIVE) {
+        u64 start=CTR_START();
+        try_view();
+        /* This retry is inside METRIC_PRESENT. METRIC_QUEUE belongs
+         * to the earlier compositor phase and is added separately. */
+        CTR_END(METRIC_LATE,start);
+        if (!lcd_queued && !gspIsPresentPending(GSP_SCREEN_BOTTOM)) {
+            start=CTR_START();
+            prepared=(u32 *)gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,NULL,NULL);
+            panel_source_bands=cached_lower && cached_version ? cached_bands : NULL;
+            const u8 *pixels=graphics_lower(cached_lower ? cached_lower : bottom);
+            if (prepared && update_lower(prepared,pixels))
+                GSPGPU_FlushDataCache(prepared,320*240*sizeof(*prepared));
+            CTR_END(METRIC_LOWER,start);
+        }
+    }
+    retry_views=0;
     wait_screen(GSP_SCREEN_TOP,GSPGPU_EVENT_VBlank0);
 #else
     while (gspIsPresentPending(GSP_SCREEN_TOP) || gspIsPresentPending(GSP_SCREEN_BOTTOM))
@@ -671,6 +796,10 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
     }
 #endif
     const bool stereo = left && right && left != right;
+#ifdef __3DS__
+    bool flipping=false;
+    u64 shown=0;
+#endif
     gfxSet3D(stereo);
     u32 *l = (u32 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     u32 *r = stereo ? (u32 *)gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL) : NULL;
@@ -689,9 +818,7 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #ifdef CTR_LAB
         !title_panel_visible() &&
 #endif
-        (bw_overlay_is_loaded(91) || bw_overlay_is_loaded(131) ||
-         bw_overlay_is_loaded(70) || bw_overlay_is_loaded(110) ||
-         bw_overlay_is_loaded(67) || bw_overlay_is_loaded(211))) {
+        paired_menu_overlay()) {
         void *lower=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,NULL,NULL);
         menu_pair=gx_lcd_menu(top,bottom,l,lower);
         if (menu_pair) {
@@ -710,8 +837,13 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #endif
     if (cached_lower) bottom = cached_lower;
 #if defined(__3DS__) || defined(CTR_TEST_GRAPHICS)
-    panel_source_bands=cached_lower && cached_version ? cached_bands : NULL;
-    bottom = graphics_lower(bottom);
+#ifdef __3DS__
+    if (!prepared)
+#endif
+    {
+        panel_source_bands=cached_lower && cached_version ? cached_bands : NULL;
+        bottom = graphics_lower(bottom);
+    }
 #endif
 #ifdef __3DS__
     wait_screen(GSP_SCREEN_BOTTOM,GSPGPU_EVENT_VBlank1);
@@ -720,10 +852,14 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #ifdef __3DS__
     if (gpu) {
         u64 lower_start=CTR_START();
-        if (!menu_pair && update_lower(b,bottom)) GSPGPU_FlushDataCache(b,320*240*sizeof(*b));
+        if (!menu_pair && b!=prepared && update_lower(b,bottom)) GSPGPU_FlushDataCache(b,320*240*sizeof(*b));
         CTR_END(METRIC_LOWER,lower_start);
         u64 finish_start=CTR_START();
-        gx_lcd_finish();
+        /* Let the GX queue swap when it is done. A capture reads the
+         * buffers now, so it still waits here. */
+        shown=gx_lcd_flipped();
+        flipping=!diag.due && (!diag.enabled || diag.content) && gx_lcd_present(stereo);
+        if (!flipping) gx_lcd_finish();
         CTR_END(METRIC_LCD,finish_start);
         lcd_queued=false;
     } else
@@ -732,20 +868,33 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
     blit(l, left ? left : top, left ? 320 : 256, left ? 0 : 40);
     if (stereo)
         blit(r, right, 320, 0);
-    if (update_lower(b, bottom)) {
+    if (
+#ifdef __3DS__
+        b!=prepared &&
+#endif
+        update_lower(b, bottom)) {
         gfxFlushBuffers();
     } else {
         GSPGPU_FlushDataCache(l, 400 * 240 * sizeof(*l));
         if (stereo) GSPGPU_FlushDataCache(r, 400 * 240 * sizeof(*r));
     }
     }
-    gfxScreenSwapBuffers(GFX_TOP, stereo);
-    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+#ifdef __3DS__
+    if (!flipping)
+#endif
+    {
+        gfxScreenSwapBuffers(GFX_TOP, stereo);
+        gfxScreenSwapBuffers(GFX_BOTTOM, false);
+    }
 #if defined(__3DS__) && defined(__arm__)
     home_note(l, b, stereo);
 #endif
     u64 submitted=svcGetSystemTick();
     if (CTR_SPRINT_ACTIVE) cadence.last_shown=submitted;
+    cadence_submit(stereo);
+#if defined(__3DS__) && defined(__arm__)
+    if (ctr_collect) ++ctr_display_views[stereo ? 2 : left ? 1 : 0];
+#endif
 #if defined(__3DS__) && defined(__arm__)
     if (CTR_SPRINT_ACTIVE && ctr_sprint_pending && !diag.battle) {
         /* Wait for an actual field submission. A narrow display or a map
@@ -758,7 +907,14 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 #ifdef CTR_BENCHMARK
     benchmark_submit(submitted);
 #else
-    if (CTR_STRIDEPAN_ACTIVE && diag.measure) stridepan_submit(submitted);
+    if (CTR_STRIDEPAN_ACTIVE && diag.measure) {
+#ifdef __3DS__
+        /* A queued pair is timed when it was handed over, one draw later. */
+        if (shown) stridepan_submit(shown);
+        if (!flipping)
+#endif
+        stridepan_submit(submitted);
+    }
 #endif
     if (diag.enabled) diag_capture(top, bottom, left, stereo ? right : NULL);
     else if (diag.measure) ++diag.shown;
@@ -768,6 +924,14 @@ void ctr_present_draw(const unsigned char *top, const unsigned char *bottom,
 enum { CHUNK = 256, COUNT = 9 };
 static ndspWaveBuf waves[COUNT];
 static s16 *pcm;
+#if defined(__3DS__) && !defined(CTR_NO_VOICES)
+#include "voice.inc"
+#else   /* host tests of the frame pacing: the stream alone */
+static void voice_open(void) {}
+static void voice_close(void) { ndspExit(); }
+static void voice_mixing(unsigned i) { (void)i; }
+static void voice_queued(void) {}
+#endif
 
 static void audio_close(void)
 {
@@ -776,7 +940,7 @@ static void audio_close(void)
 #endif
     if (!pcm) return;
     ndspChnWaveBufClear(0);
-    ndspExit();
+    voice_close();
     linearFree(pcm);
     pcm = NULL;
 }
@@ -805,6 +969,7 @@ static void audio_open(unsigned rate)
         waves[i].data_pcm16 = pcm + i * 2 * CHUNK;
         waves[i].nsamples = CHUNK;
     }
+    voice_open();
     if (diag.enabled) fprintf(stderr, "CTR NDSP ready at %u Hz\n", rate);
 }
 
@@ -835,9 +1000,11 @@ int ctr_present_audio(void (*mix)(short *, unsigned), unsigned rate)
             if (ctr_collect && lcd_queued) ++ctr_retry_frames;
         }
 #endif
+        voice_mixing(next);
         mix(wave->data_pcm16, CHUNK);
         DSP_FlushDataCache(wave->data_pcm16, CHUNK * 2 * sizeof(*pcm));
         ndspChnWaveBufAdd(0, wave);
+        voice_queued();
         next = (next + 1) % COUNT;
     }
     stalled = filled ? 0 : stalled + 1;

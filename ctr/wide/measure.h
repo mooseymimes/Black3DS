@@ -60,5 +60,7 @@ static inline void ctr_view_add(CtrViewStats *s,const CtrViewStats *part)
     if (part->farthest>s->farthest) s->farthest=part->farthest;
 }
 
+/* Whether these statistics expose the margins. See wide.c. */
+int ctr_view_accepts(const CtrViewStats *s);
 int ctr_view_finish(const CtrViewStats *s);
 int ctr_view_mono_field(void);

@@ -11,6 +11,11 @@ int gx_lcd_top(const unsigned char *src, const unsigned char *right, unsigned wi
 int gx_lcd_submit(const unsigned char *src, const unsigned char *right, unsigned width,
                   void *dst_l, void *dst_r);
 void gx_lcd_finish(void);
+/* Instead of finishing: swap both LCDs when the queue ends. Zero if the
+ * caller has to finish and swap itself. */
+int gx_lcd_present(int stereo);
+void gx_lcd_settle(void);
+unsigned long long gx_lcd_flipped(void);
 /* Two full 256x192 DS screens, one upload and two LCD transfers. */
 int gx_lcd_menu(const unsigned char *top,const unsigned char *bottom,
                 void *upper,void *lower);

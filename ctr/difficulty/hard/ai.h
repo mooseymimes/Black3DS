@@ -1,4 +1,4 @@
-/* Portable battle AI core for Pokemon Black.
+/* Portable battle AI core for Black3DS.
  *
  * Everything here is pure C with no game dependencies: the ROM adapter fills an AiView
  * from the battle engine and acts on the AiDecision; host tests fill it by hand.

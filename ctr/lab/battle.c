@@ -322,7 +322,7 @@ static int cpu_action(BtlClient *client)
 }
 
 /* -1 keeps the native action controller, 0 waits, 1 advances this slot.
- * When a trainer is down to their last Pokemon, give them control even if
+ * When a trainer is down to their last battler, give them control even if
  * the survivor is standing in the second position. */
 int lab_action(BtlClient *client)
 {

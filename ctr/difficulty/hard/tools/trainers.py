@@ -1,4 +1,4 @@
-"""Pokemon Black trainer data (a/0/9/2 trdata, a/0/9/3 trpoke) <-> Python objects.
+"""IRBO trainer data (a/0/9/2 trdata, a/0/9/3 trpoke) <-> Python objects.
 
 trdata (20 bytes):
   0 u8  format flags (bit0: custom moves, bit1: held items)

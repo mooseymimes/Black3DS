@@ -21,7 +21,7 @@ static unsigned ctr_relief_light,ctr_relief_full,ctr_water_draws,ctr_toy_draws;
  * doesn't read it. Avoid retaining a pointer to an evicted normal map. */
 static C3D_Tex neutral_map;
 static C3D_RenderTarget *target[3];
-static int eye_uniform, limits_uniform;
+static int eye_uniform, limits_uniform, perspective_depth;
 typedef struct {
     C3D_Tex *tex;
     C3D_Tex *normal;
@@ -33,7 +33,7 @@ typedef struct {
 typedef struct {
     unsigned width, height, clear, alpha, n, used, indices, haze;
     float focus, gain, lo, hi, pivot;
-    int project, packed;
+    int project, packed, strip;
     PicaBatch batch[PICA_POLYS];
 } PicaFrame;
 static PicaFrame scene, previous;
@@ -49,6 +49,47 @@ static u16 *indices;
 static u32 *readback;
 static DVLB_s *dvlb;
 static shaderProgram_s shader;
+#ifdef CTR_MONO_STREAM
+/* The program stays bound. Only the UV attribute length and stride
+ * change during a wide single-eye world pass. Keep the original
+ * descriptors for the HUD, LCD, capture and stereo draws that follow. */
+int pica_mono_stream;
+static struct {
+    int flag,ready;
+    C3D_AttrInfo attributes,regular;
+    C3D_BufInfo buffers,regular_buffers;
+} mono_stream;
+
+static void mono_init(void)
+{
+    mono_stream.flag=shaderInstanceGetUniformLocation(shader.vertexShader,"mono");
+    if (mono_stream.flag<0x68 || mono_stream.flag>=0x78) return;
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER,mono_stream.flag,false);
+    if (!access("fullverts",R_OK)) return;
+    mono_stream.regular=*C3D_GetAttrInfo();
+    mono_stream.regular_buffers=*C3D_GetBufInfo();
+    C3D_AttrInfo *a=&mono_stream.attributes;
+    AttrInfo_Init(a);
+    if (AttrInfo_AddLoader(a,0,GPU_FLOAT,4)<0 ||
+        AttrInfo_AddLoader(a,1,GPU_FLOAT,2)<0 ||
+        AttrInfo_AddLoader(a,2,GPU_UNSIGNED_BYTE,4)<0) return;
+    BufInfo_Init(&mono_stream.buffers);
+    mono_stream.ready=BufInfo_Add(&mono_stream.buffers,vertices,sizeof(PicaMonoVertex),3,0x210)>=0;
+}
+
+void pica_mono_begin(void)
+{
+    pica_mono_stream=mono_stream.ready && scene.width==320 && scene.height==192 &&
+                     scene.project && !scene.packed;
+}
+
+static void mono_bind(int enabled)
+{
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER,mono_stream.flag,enabled);
+    C3D_SetAttrInfo(enabled ? &mono_stream.attributes : &mono_stream.regular);
+    C3D_SetBufInfo(enabled ? &mono_stream.buffers : &mono_stream.regular_buffers);
+}
+#endif
 static struct {
     shaderProgram_s program;
     DVLB_s *code;
@@ -73,7 +114,8 @@ static struct {
     C3D_FVec rows[3*SKIN_MATRICES];
 } skin;
 
-enum { RIGID_DRAWS=48 };
+/* Preserve the original list budget when actors also use translations. */
+enum { RIGID_DRAWS=48+PICA_CELL_DRAWS };
 static struct {
     int uniform,tex_offset;
     unsigned draws;
@@ -81,6 +123,8 @@ static struct {
     C3D_FVec offset[RIGID_DRAWS],scroll[RIGID_DRAWS];
     unsigned scrolling;
 } rigid;
+
+#include "object_state.inc"
 
 static int pica_mesh_enabled(void)
 {
@@ -114,6 +158,7 @@ static void pica_close(void)
         if (cache[i].epoch) C3D_TexDelete(&cache[i].tex);
     if (vertices) linearFree(vertices);
     if (readback) linearFree(readback);
+    if (object.data) linearFree(object.data);
     if (compact.code) {
         shaderProgramFree(&compact.program);
         DVLB_Free(compact.code);
@@ -160,6 +205,8 @@ PicaPacked *pica_packed_buffer(void)
     return scene.packed ? (PicaPacked*)vertices : NULL;
 }
 
+static void object_init(void);
+
 static int pica_init(void)
 {
     gpu_status = -1;
@@ -172,7 +219,10 @@ static int pica_init(void)
     C3D_BindProgram(&shader);
     eye_uniform = shaderInstanceGetUniformLocation(shader.vertexShader,"eye");
     limits_uniform = shaderInstanceGetUniformLocation(shader.vertexShader,"limits");
-    if (eye_uniform<0 || limits_uniform<0) return 0;
+    perspective_depth=shaderInstanceGetUniformLocation(shader.vertexShader,"perspectiveDepth");
+    if (eye_uniform<0 || limits_uniform<0 || perspective_depth<0x68 || perspective_depth>=0x78)
+        return 0;
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER,perspective_depth,false);
     skin.flag=shaderInstanceGetUniformLocation(shader.vertexShader,"resident");
     skin.wide=shaderInstanceGetUniformLocation(shader.vertexShader,"widePose");
     skin.pose=shaderInstanceGetUniformLocation(shader.vertexShader,"pose");
@@ -205,6 +255,10 @@ static int pica_init(void)
     C3D_BufInfo *b = C3D_GetBufInfo();
     BufInfo_Init(b);
     BufInfo_Add(b,vertices,sizeof(*vertices),3,0x210);
+#ifdef CTR_MONO_STREAM
+    mono_init();
+#endif
+    object_init();
 #ifdef BLACK3DS_EXPERIMENTAL_PACKED
     packed_init();
 #endif
@@ -215,9 +269,18 @@ static int pica_init(void)
     return 1;
 }
 
+#include "battle_stage.inc"
+static unsigned field_clear_saved,mono_displays,mono_points,rigid_flushes,rigid_merged;
+
 PicaVertex *pica_begin(unsigned w, unsigned clear, unsigned alpha, int stereo)
 {
+#ifdef CTR_MONO_STREAM
+    pica_mono_stream=0;
+#endif
+    { extern void gx_lcd_settle(void); gx_lcd_settle(); }
+    battle_discard_list();
     skin.draws=skin.matrices=skin.vertices=skin.indices=0;
+    object.draws=0;
     rigid.draws=rigid.scrolling=0;
     if (gpu_status < 0 || (gpu_status == 0 && !pica_init())) return NULL;
     if (stereo && (!target[2] || w!=320)) return NULL;
@@ -238,6 +301,7 @@ PicaVertex *pica_begin(unsigned w, unsigned clear, unsigned alpha, int stereo)
     indices=NULL;
     scene.project=0;
     scene.packed=0;
+    scene.strip=0;
     scene.focus=scene.gain=scene.pivot=0;
     scene.lo=-.01875f;
     scene.hi=.01875f;
@@ -256,7 +320,7 @@ unsigned short *pica_begin_indices(void)
 
 static unsigned vertex_bytes(unsigned used)
 {
-    return used*(scene.packed ? sizeof(PicaPacked) : sizeof(PicaVertex));
+    return used*(scene.packed ? sizeof(PicaPacked) : pica_stride());
 }
 
 static int skin_indexed(void)
@@ -287,16 +351,51 @@ void pica_skin_prefix(unsigned nvertices, unsigned nindices, int changed)
     }
 }
 
+/* Resident writes survive skipped swaps. Keep byte offsets, not vertex
+ * numbers, so a slider change cannot reinterpret an outstanding range.
+ * Merge touching cache lines before the first draw that needs them. */
+typedef struct { unsigned lo,hi; } DirtyMesh;
+enum { DIRTY_LIMIT=32 };
+static DirtyMesh dirty_mesh[DIRTY_LIMIT];
+static unsigned dirty_count;
+
+static void flush_meshes(void)
+{
+    if (ctr_collect) rigid_flushes+=dirty_count;
+    for (unsigned i=0;i<dirty_count;++i)
+        flush_range(vertices,dirty_mesh[i].lo,dirty_mesh[i].hi);
+    dirty_count=0;
+}
+
 void pica_rigid_flush(unsigned first, unsigned count)
 {
-    if (first>=PICA_CORNERS || count>PICA_CORNERS-first || !pica_rigid_available()) return;
-    flush_range(vertices,vertex_bytes(first),vertex_bytes(first+count));
+    if (!count || first>=PICA_CORNERS || count>PICA_CORNERS-first || !pica_rigid_available()) return;
+    unsigned lo=vertex_bytes(first)&~31u,hi=(vertex_bytes(first+count)+31u)&~31u;
+    /* Existing intervals are disjoint and non-adjacent. Combining an
+     * overlapping interval cannot reach a previously rejected interval. */
+    for (unsigned i=0;i<dirty_count;) {
+        DirtyMesh d=dirty_mesh[i];
+        if (hi<d.lo || lo>d.hi) { ++i; continue; }
+        if (d.lo<lo) lo=d.lo;
+        if (d.hi>hi) hi=d.hi;
+        dirty_mesh[i]=dirty_mesh[--dirty_count];
+        if (ctr_collect) ++rigid_merged;
+    }
+    if (dirty_count==DIRTY_LIMIT) flush_meshes();
+    dirty_mesh[dirty_count++]=(DirtyMesh){lo,hi};
 }
 
 static void flush_geometry(unsigned used)
 {
-    flush_range(vertices,vertex_bytes(skin.vertices),vertex_bytes(used));
-    flush_range(indices,skin.indices*sizeof(*indices),scene.indices*sizeof(*indices));
+    if (rigid.draws && dirty_count) flush_meshes();
+    if (ctr_collect && pica_mono_stream) {
+        ++mono_displays;
+        mono_points+=used;
+    }
+    const unsigned start=battle_flush_start(used,skin.vertices);
+    flush_range(vertices,vertex_bytes(start),vertex_bytes(used));
+    unsigned first=battle_elements.active ? battle_commit_indices(indices,scene.indices) : skin.indices;
+    flush_range(indices,first*sizeof(*indices),scene.indices*sizeof(*indices));
 }
 
 void pica_projection(float focus, float gain, float lo, float hi, float pivot)
@@ -404,6 +503,8 @@ int pica_surface_batch(const unsigned char *rgba, unsigned tw, unsigned th, unsi
     if (scene.n>=PICA_POLYS || first>capacity || count>capacity-first) return 0;
     C3D_Tex *tex=rgba ? pica_texture(rgba,tw,th,hash,(style<<2)|(bump==1)) : NULL;
     if (rgba && !tex) return 0;
+    /* Use the original per-eye material setup on animated strip scenes. */
+    if (tw==1024 && th==16) scene.strip=1;
     if ((style&7)==4) ++ctr_water_draws;
     else if (style) ++ctr_toy_draws;
     C3D_Tex *normal=NULL;
@@ -451,14 +552,31 @@ int pica_rigid_batch(float x, float y, float z, float w, float du, float dv)
     return 1;
 }
 
+
+#include "object.inc"
+
+/* Only queued, never-sampled textures need conversion. Unrelated raw
+ * entries can survive many skipped swaps. Scan this draw list just once
+ * for the pair, before waiting for command-buffer ownership on a direct
+ * view. The actual linear vertex/index flush stays behind that fence. */
+static void pica_prepare_textures(void)
+{
+    /* Field geometry keeps its original order, index storage and batch
+     * boundaries. Resolve state transitions only for a consumed pair. */
+    if (CTR_TEMPO_ACTIVE && scene.project && !battle_prefix.active && scene.n>1 &&
+        !scene.strip)
+        stereo_prepare_draw();
+    if (CTR_CREST_ACTIVE && ctr_raw_count) {
+        for (unsigned i=0;i<scene.n && ctr_raw_count;++i)
+            if (scene.batch[i].tex) ctr_finish_raw(scene.batch[i].tex);
+        object_textures();
+    }
+}
+
 /* Only a direct view changes raster resolution. DS captures and feedback
  * still consume the exact game-sized projection and readback. */
 static void draw_view(unsigned y, int right, unsigned width, unsigned height)
 {
-    if (CTR_CREST_ACTIVE && ctr_raw_count) {
-        for (unsigned i=0;i<scene.n && ctr_raw_count;++i)
-            if (scene.batch[i].tex) ctr_finish_raw(scene.batch[i].tex);
-    }
     /* Both eyes consume the same stream and program. Switch back only
      * after the last view, before any 2D, feedback or LCD quad. */
     if (scene.packed && !right) {
@@ -467,6 +585,10 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
         C3D_SetBufInfo(&compact.buffers);
     }
     int eye=scene.packed ? compact.eye : eye_uniform;
+    /* The same program also draws captures, menus and flat HUD quads.
+     * Keep the inexpensive flat branch as the default between views. */
+    const int curved=!scene.packed && scene.project && scene.height==384;
+    if (curved) C3D_BoolUnifSet(GPU_VERTEX_SHADER,perspective_depth,true);
     /* min(focus-W, focus+pivot-2W) before applying the eye sign.
      * With no pivot the second expression duplicates the first. */
     C3D_FVUnifSet(GPU_VERTEX_SHADER,scene.packed ? compact.limits : limits_uniform,
@@ -477,11 +599,16 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
         C3D_FVUnifSet(GPU_VERTEX_SHADER,eye,.8f,0,scene.focus,right ? -scene.gain : scene.gain);
     else
         C3D_FVUnifSet(GPU_VERTEX_SHADER,eye,!right,right,0,0);
+    object_draw();
+#ifdef CTR_MONO_STREAM
+    if (pica_mono_stream) mono_bind(1);
+#endif
     int textured=-1, crop=-1, old_faces=-1, depth=-1, old_wrap=-1, actor=0;
     C3D_Tex *last=NULL,*normal=NULL;
     unsigned key=0, next_skin=0;
     int resident=0;
-    if (skin.draws && scene.project) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,true);
+    const int wide_skin=skin.draws && scene.project && !pica_mono_stream;
+    if (wide_skin) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,true);
     static const C3D_FVec zero_offset;
     const C3D_FVec *offset=&zero_offset;
     const C3D_FVec *scroll=&zero_offset;
@@ -489,6 +616,7 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
     int last_w=-1, last_h=-1, normal_wrap=-1;
     for (unsigned i=0;i<scene.n;++i) {
         const PicaBatch *b=&scene.batch[i];
+        const StereoRaster *plan=stereo_plan ? stereo_raster+i : NULL;
         if (scene.packed) {
             int w=b->tex ? b->tex->width : 0, h=b->tex ? b->tex->height : 0;
             if (w!=last_w || h!=last_h) {
@@ -520,7 +648,19 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
                 ++next_skin;
             }
         }
-        if (rigid.draws) {
+        if (plan) {
+            if (plan->changes&STEREO_SCROLL) {
+                scroll=plan->slot ? rigid.scroll+plan->slot-1 : &zero_offset;
+                *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER,rigid.tex_offset,1)=*scroll;
+            }
+            if (plan->changes&STEREO_SHIFT) {
+                offset=plan->slot ? rigid.offset+plan->slot-1 : &zero_offset;
+                *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER,rigid.uniform,1)=*offset;
+            }
+            /* Only coalesce repeated state in the field. Battles can
+             * change billboard and depth state between adjacent cells. */
+            if (!battle_prefix.active && (plan->changes&STEREO_SAME)) goto bind_diffuse;
+        } else if (rigid.draws) {
             int match=next_rigid<rigid.draws && rigid.batch[next_rigid]==i;
             if (rigid.scrolling) {
                 const C3D_FVec *uv=match ? &rigid.scroll[next_rigid] : &zero_offset;
@@ -538,11 +678,12 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
          * each billboard and restore perspective for the next batch. */
         if (actor!=(b->cropped==PICA_BILLBOARD)) {
             actor=!actor;
+            if (curved) C3D_BoolUnifSet(GPU_VERTEX_SHADER,perspective_depth,!actor);
             if (actor) C3D_FVUnifSet(GPU_VERTEX_SHADER,eye,.8f,right ? -1.f : 1.f,0,0);
             else C3D_FVUnifSet(GPU_VERTEX_SHADER,eye,.8f,0,scene.focus,right ? -scene.gain : scene.gain);
         }
-        int material=b->tex ? (b->cropped==CTR_HAZE_BATCH ? 2 : 1) : 0;
-        if (b->normal) material+=2;
+        int material=plan ? plan->material :
+            (b->tex ? 1+(b->cropped==CTR_HAZE_BATCH) : 0)+(b->normal ? 2 : 0);
         if (textured!=material) {
             if (textured>=3) {
                 C3D_TexEnvInit(C3D_GetTexEnv(1));
@@ -602,26 +743,28 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
                 C3D_TexBind(1,normal);
             }
         }
-        if (b->tex && (b->tex!=last || old_wrap!=b->wrap)) {
-            last=b->tex; old_wrap=b->wrap;
-            C3D_TexSetWrap(last,pica_wrap(b->wrap),pica_wrap(b->wrap>>1));
-            C3D_TexBind(0,last);
-        }
-        int faces=(b->attr>>6)&3;
+        int faces=plan ? plan->faces : (b->attr>>6)&3;
         if (old_faces!=faces) {
             old_faces=faces;
             C3D_CullFace(faces==3 ? GPU_CULL_NONE : faces==2 ? GPU_CULL_BACK_CCW : GPU_CULL_FRONT_CCW);
         }
-        bool writes=((b->attr>>16)&31)==31 || (b->attr & (1<<11));
-        int mode=(b->attr&(1<<14))|writes;
+        int mode=plan ? plan->depth :
+            (b->attr&(1<<14)) | (((b->attr>>16)&31)==31 || (b->attr & (1<<11)));
         if (depth!=mode) {
             depth=mode;
-            C3D_DepthTest(true,(mode&(1<<14)) ? GPU_GEQUAL : GPU_GREATER, writes ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
+            C3D_DepthTest(true,(mode&(1<<14)) ? GPU_GEQUAL : GPU_GREATER, (mode&1) ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
         }
         if (crop!=(b->cropped==PICA_SCREEN)) {
             crop=b->cropped==PICA_SCREEN;
             unsigned edge = width/10;
             C3D_SetScissor(crop?GPU_SCISSOR_NORMAL:GPU_SCISSOR_DISABLE,edge,y,width-edge,y+height);
+        }
+bind_diffuse:
+        if (plan ? (plan->changes&STEREO_TEX) :
+            (b->tex && (b->tex!=last || old_wrap!=b->wrap))) {
+            last=b->tex; old_wrap=b->wrap;
+            C3D_TexSetWrap(last,pica_wrap(b->wrap),pica_wrap(b->wrap>>1));
+            C3D_TexBind(0,last);
         }
         if (scene.indices)
             C3D_DrawElements(GPU_TRIANGLES,b->count,C3D_UNSIGNED_SHORT,indices+b->first);
@@ -629,8 +772,9 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
             C3D_DrawArrays(GPU_TRIANGLES,b->first,b->count);
     }
     /* The compositor quads use this same shader and the ordinary layout. */
+    if (curved && !actor) C3D_BoolUnifSet(GPU_VERTEX_SHADER,perspective_depth,false);
     if (resident) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.flag,false);
-    if (skin.draws && scene.project) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,false);
+    if (wide_skin) C3D_BoolUnifSet(GPU_VERTEX_SHADER,skin.wide,false);
     if (offset!=&zero_offset)
         C3D_FVUnifSet(GPU_VERTEX_SHADER,rigid.uniform,0,0,0,0);
     if (scroll!=&zero_offset)
@@ -647,10 +791,14 @@ static void draw_view(unsigned y, int right, unsigned width, unsigned height)
         C3D_SetAttrInfo(&compact.regular);
         C3D_SetBufInfo(&compact.regular_buffers);
     }
+#ifdef CTR_MONO_STREAM
+    if (pica_mono_stream) mono_bind(0);
+#endif
 }
 
 static void draw_eye(unsigned y, int right)
 {
+    if (!right) pica_prepare_textures();
     draw_view(y,right,scene.width,192);
 }
 
@@ -658,19 +806,21 @@ const unsigned char *pica_draw(unsigned used)
 {
     /* Byte-compare small scenes, including batch order, uniforms, textures
      * and both projections. The readback is immutable between transfers. */
+    battle_prepare_draw();
     scene.used=used;
     const size_t n=offsetof(PicaFrame,batch)+scene.n*sizeof(PicaBatch);
     const size_t bytes=vertex_bytes(used);
     const size_t ib=scene.indices*sizeof(*indices);
-    const int small=!skin.draws && !rigid.draws && bytes<=sizeof(saved) && ib<=sizeof(saved_indices);
+    const u16 *staged=battle_elements.active ? battle_elements.cpu : indices;
+    const int small=!skin.draws && !rigid.draws && !object.draws && bytes<=sizeof(saved) && ib<=sizeof(saved_indices);
     if (can_reuse && small && !memcmp(&previous,&scene,n)
-        && (!ib || !memcmp(saved_indices,indices,ib))
+        && (!ib || !memcmp(saved_indices,staged,ib))
         && !memcmp(saved,vertices,bytes)) return (const u8*)readback;
     can_reuse=small;
     if (can_reuse) {
         memcpy(&previous,&scene,n);
         memcpy(saved,vertices,bytes);
-        if (ib) memcpy(saved_indices,indices,ib);
+        if (ib) memcpy(saved_indices,staged,ib);
     }
     const unsigned w=scene.width,h=scene.height;
     C3D_RenderTarget *rt=target[h==384 ? 2 : w==320];

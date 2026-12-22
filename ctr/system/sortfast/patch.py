@@ -23,6 +23,10 @@ def cull_pass(path):
     # Preserve the complete eligibility test and the original path for
     # captures, diagnostics, small scenes and inactive widescreen.
     cull = cull.replace(call, "ctr_sort_visible(&g_hw.geom,g_hw.swap_param&1u,d3,&unsup)")
+    small = "g_hw.geom.n_polys>=1024"
+    if cull.count(small) != 1:
+        raise ValueError("Unexpected small scene test")
+    cull = cull.replace(small, "(g_hw.geom.n_polys>=1024 || CTR_OBJECTS)")
     fallback = "#ifdef CTR_SCENERY\n        ctr_scenery_restore();\n#endif\n"
     # Deferred captures start with opaque, unlit, non-shadow, alpha-31
     # materials. Only the suffix can need alpha repair or reordering.

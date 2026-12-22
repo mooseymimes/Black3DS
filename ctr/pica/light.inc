@@ -172,9 +172,9 @@ static void ctr_sun_tint(PicaVertex *vertices, PicaPacked *packed,
         green=182+2*key+((day*(key+sheen))>>8)+sun->green;
         blue=223+key+((day*(sheen-20))>>8)+sun->blue;
     }
-    unsigned stride=packed ? sizeof(*packed) : sizeof(*vertices);
+    unsigned stride=packed ? sizeof(*packed) : pica_stride();
     unsigned char *v=packed ? (unsigned char *)(packed+first) :
-                              (unsigned char *)(vertices+first);
+                              (unsigned char *)pica_at(vertices,first);
     for (;first<end;first++,v+=stride) {
         unsigned char *rgb=v+stride-4;
         unsigned r=(rgb[0]*red+128)>>8, g=(rgb[1]*green+128)>>8;

@@ -303,7 +303,7 @@ static void cards_render(void)
             char text[40];
             snprintf(text,sizeof text,"DELETE FILE 0%d  %.7s?",cards.focus+1,c->meta.trainer);
             lab_center(128,107,text,PAPER);
-            lab_center(128,121,"ALL PROGRESS AND POKEMON WILL BE LOST",LAB_CORAL);
+            lab_center(128,121,"ALL PROGRESS IN THIS FILE WILL BE LOST",LAB_CORAL);
             lab_center(128,138,"HOLD A FOR ONE SECOND TO DELETE",PAPER);
             box(36,151,184,6,CARD_GREY);
             box(37,152,182*cards.hold/HOLD_FRAMES,4,CARD_RED);

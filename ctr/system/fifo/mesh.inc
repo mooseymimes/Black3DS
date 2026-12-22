@@ -7,7 +7,7 @@
  * Bound decoded data separately so stale lists cannot fill the pose area. */
 enum { CTR_MESH_LIMIT = 384 * 1024, CTR_MESH_ARENA = CTR_MESH_LIMIT + 192 * 1024,
        CTR_MESH_BATCH = 1, CTR_MESH_END = 2,
-       CTR_MESH_RGB = 4, CTR_MESH_ST = 8, CTR_MESH_NORMAL = 16 };
+       CTR_MESH_RGB = 4, CTR_MESH_ST = 8, CTR_MESH_NORMAL = 16, CTR_MESH_MIXED = 32 };
 typedef struct {
     fx32 x,y,z;
     s16 s,t;
@@ -19,10 +19,18 @@ typedef struct {
 
 typedef struct { fx32 x,y,z,w; } CtrOffset;
 typedef struct {
-    G3dLight light;
-    fx32 direction[12], basis[12];
-    unsigned mask, generation, projected;
+    fx32 basis[12];
+    unsigned generation, projected;
     CtrOffset *offsets;
+} CtrProjection;
+typedef struct {
+    CtrProjection projection;
+    G3dLight light;
+    fx32 direction[12];
+    unsigned mask;
+#ifdef CTR_OBJECT
+    unsigned colors,changed,restless;
+#endif
 } CtrLighting;
 
 typedef struct CtrMesh {
@@ -34,6 +42,11 @@ typedef struct CtrMesh {
     unsigned char *key;
     G3dVertex *vertices;
     CtrLighting *lighting;
+#ifdef CTR_OBJECT
+    u32 elements,triangles,object,trusted;
+    const u32 *source;
+    s16 lo[3],hi[3];
+#endif
     CtrPoint points[];
 } CtrMesh;
 
@@ -109,7 +122,7 @@ static int ctr_mesh_decode(CtrMesh *m,const u32 *src,u32 count,u32 capacity)
                 open=0;
                 break;
             case 0x14:
-                if (pending || (p.flags&CTR_MESH_NORMAL)) return 0;
+                if (pending || (p.flags&(CTR_MESH_NORMAL|CTR_MESH_MIXED))) return 0;
                 p.slot=1+(*a&31u);
                 m->slots|=1u<<(p.slot-1);
                 pending=1;
@@ -129,13 +142,19 @@ static int ctr_mesh_decode(CtrMesh *m,const u32 *src,u32 count,u32 capacity)
                 changed=1;
                 break;
             case 0x21:
-                /* A single live vector matrix and material throughout.
-                 * Inherited colour before the first normal, explicit
-                 * colours and stack restores use the GX interpreter. */
-                if (!open || m->slots || (p.flags&CTR_MESH_RGB) ||
-                    (m->count && !(p.flags&CTR_MESH_NORMAL))) return 0;
+                if (!open || m->slots) return 0;
+                /* Some maps store both baked colours and normals. With
+                 * lights off NORMAL changes only the normal register.
+                 * Keep the last one and recheck the light mask on every
+                 * submission before allowing this form to execute. */
+                if (p.flags&CTR_MESH_RGB) {
+                    if (m->count && !(m->points[0].flags&CTR_MESH_RGB)) return 0;
+                    p.flags|=CTR_MESH_MIXED;
+                } else {
+                    if (m->count && !(p.flags&CTR_MESH_NORMAL)) return 0;
+                    p.flags|=CTR_MESH_NORMAL;
+                }
                 p.normal=*a;
-                p.flags|=CTR_MESH_NORMAL;
                 changed=1;
                 break;
             case 0x22:
@@ -176,9 +195,32 @@ static int ctr_mesh_decode(CtrMesh *m,const u32 *src,u32 count,u32 capacity)
     return m->count && !pending && !open && !changed;
 }
 
+/* A static precoloured model can use the same clip offsets, visibility
+ * reductions and PICA slots as a lit mesh. Both attributes are supplied
+ * before the first vertex. No inherited colour, UV or bone can go stale.
+ * Only reserve the projection metadata, inside the existing arena. */
+#ifdef CTR_SCENERY
+static inline int ctr_mesh_baked(const CtrMesh *m)
+{
+    const u32 attrs=CTR_MESH_RGB|CTR_MESH_ST;
+    return !m->slots && m->count>=32 && (m->points->flags&attrs)==attrs;
+}
+#endif
+
 static u32 ctr_mesh_extra(const CtrMesh *m)
 {
-    return (m->points[0].flags&CTR_MESH_NORMAL) ? sizeof(CtrLighting) : 0;
+    if (m->points[0].flags&CTR_MESH_NORMAL) return sizeof(CtrLighting);
+#ifdef CTR_SCENERY
+    if (ctr_mesh_baked(m)) return sizeof(CtrProjection);
+#endif
+    return 0;
+}
+
+/* Called only on a lit or eligible baked list. Short lit commands use
+ * their own storage, so take the explicit pointer for that case. */
+static inline CtrProjection *ctr_mesh_projection(const CtrMesh *m)
+{
+    return m->lighting ? &m->lighting->projection : (CtrProjection *)(m->ends+m->batches);
 }
 
 /* A read-only probe never recycles mesh storage or publishes a partial
@@ -190,10 +232,63 @@ static inline u32 ctr_mesh_bucket(const u32 *words,u32 count)
 
 static inline CtrMesh *ctr_mesh_cached(const u32 *words,u32 count,u32 key)
 {
-    for (CtrMesh *m=ctr_mesh_index[key];m;m=m->next)
-        if (m->words==count && ctr_words_equal((const u32 *)(m->points+m->count),words,count)) return m;
+    for (CtrMesh *m=ctr_mesh_index[key];m;m=m->next) {
+        if (m->words!=count) continue;
+        const u32 *kept=(const u32 *)(m->points+m->count);
+#ifdef CTR_OBJECT
+        /* Static lists are megabytes of reads per second. A list sent from
+         * the same address again is checked at spread out words, and in full
+         * on every 32nd submission. */
+        if (m->object && m->source==words && m->trusted && pica_object_mode) {
+            const u32 step=1+count/32;
+            u32 changed=0;
+            for (u32 i=m->trusted%step;i<count;i+=step) changed|=kept[i]^words[i];
+            if (!changed) { --m->trusted; return m; }
+            m->trusted=0;
+        }
+        if (ctr_words_equal(kept,words,count)) {
+            m->source=words;
+            m->trusted=31;
+            return m;
+        }
+#else
+        if (ctr_words_equal(kept,words,count)) return m;
+#endif
+    }
     return NULL;
 }
+
+#ifdef CTR_OBJECT
+/* Whether the whole list can live in a 16-bit object-space buffer. */
+static void ctr_mesh_shape(CtrMesh *m)
+{
+    const u32 flags=m->points->flags;
+    m->elements=m->triangles=0;
+    for (u32 j=0,begin=0;j<m->batches;++j) {
+        const u32 mode=m->points[begin].mode,n=m->ends[j]-begin,quad=mode&1;
+        begin=m->ends[j];
+        if (n<3+quad) continue;
+        const u32 count=mode==0 ? n/3 : mode==1 ? n/4 : mode==2 ? n-2 : (n-2)/2;
+        m->elements+=count*(3+quad);
+        m->triangles+=count*(1+quad);
+    }
+    fx32 lo[3]={INT32_MAX,INT32_MAX,INT32_MAX},hi[3]={INT32_MIN,INT32_MIN,INT32_MIN};
+    for (u32 i=0;i<m->count;++i) {
+        const fx32 *p=&m->points[i].x;
+        for (u32 k=0;k<3;++k) {
+            if (p[k]<lo[k]) lo[k]=p[k];
+            if (p[k]>hi[k]) hi[k]=p[k];
+        }
+    }
+    const int single=!m->slots || (m->points->slot && !(m->slots&(m->slots-1)));
+    m->object=single && m->polygons && m->count>=CTR_OBJECT_MIN && (flags&CTR_MESH_ST) &&
+              (flags&(CTR_MESH_RGB|CTR_MESH_NORMAL));
+    for (u32 k=0;k<3;++k) {
+        if (lo[k]<INT16_MIN || hi[k]>INT16_MAX) m->object=0;
+        m->lo[k]=(s16)lo[k]; m->hi[k]=(s16)hi[k];
+    }
+}
+#endif
 
 static CtrMesh *ctr_mesh_lookup(const u32 *words,u32 count)
 {
@@ -236,9 +331,10 @@ static CtrMesh *ctr_mesh_lookup(const u32 *words,u32 count)
                     it->key=NULL;
                     it->vertices=NULL;
                     it->ready=0;
-                    if (it->lighting) {
-                        it->lighting->offsets=NULL;
-                        it->lighting->projected=0;
+                    if (ctr_mesh_extra(it)) {
+                        CtrProjection *projection=ctr_mesh_projection(it);
+                        projection->offsets=NULL;
+                        projection->projected=0;
                     }
                 }
             ctr_pose_end=ctr_pool_size;
@@ -270,13 +366,17 @@ static CtrMesh *ctr_mesh_lookup(const u32 *words,u32 count)
             m->polygons+=mode==0 ? n/3 : mode==1 ? n/4 : mode==2 ? n-2 : (n-2)/2;
         begin=i+1;
     }
-    if (ctr_mesh_extra(m)) {
-        m->lighting=(CtrLighting *)ends;
-        memset(m->lighting,0,sizeof(CtrLighting));
+#ifdef CTR_OBJECT
+    ctr_mesh_shape(m);
+#endif
+    const u32 extra=ctr_mesh_extra(m);
+    if (extra) {
+        if (m->points[0].flags&CTR_MESH_NORMAL) m->lighting=(CtrLighting *)ends;
+        memset(ends,0,extra);
     }
     m->next=ctr_mesh_index[key];
     ctr_mesh_index[key]=m;
-    ctr_mesh_size+=sizeof(*m)+m->count*sizeof(CtrPoint)+count*4+m->batches*sizeof(u32)+ctr_mesh_extra(m);
+    ctr_mesh_size+=sizeof(*m)+m->count*sizeof(CtrPoint)+count*4+m->batches*sizeof(u32)+extra;
     return m;
 }
 
@@ -490,6 +590,8 @@ static int ctr_mesh_submit(const u32 *words,u32 count)
     if (!m || m->count>g->cap_verts-g->n_verts ||
         (m->scaled && gx->mtx.mode!=G3D_MTX_MODE_POSITION &&
                       gx->mtx.mode!=G3D_MTX_MODE_POSVEC)) return 0;
+    const int mixed=m->points[m->count-1].flags&CTR_MESH_MIXED;
+    if (mixed && G3D_ATTR_LIGHTS(gx->poly_attr_pending)) return 0;
     const u32 commands=gx->commands;
     const u32 inherited=gx->cr|((u32)gx->cg<<8)|((u32)gx->cb<<16);
     if (m->lighting) {
@@ -499,6 +601,9 @@ static int ctr_mesh_submit(const u32 *words,u32 count)
     } else
 #ifdef CTR_SKIN
     if (!ctr_skin_defer(gx,m))
+#endif
+#ifdef CTR_SCENERY
+    if (!ctr_baked_submit(gx,m))
 #endif
     {
         G3dVertex *cache=ctr_mesh_pose(m,gx,inherited);
@@ -513,6 +618,7 @@ static int ctr_mesh_submit(const u32 *words,u32 count)
             }
         }
     }
+    if (mixed) g3d_gx_exec(gx,0x21,&m->points[m->count-1].normal);
     ctr_mesh_finish(gx,m,commands);
     return 1;
 }

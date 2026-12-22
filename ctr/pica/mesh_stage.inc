@@ -53,7 +53,9 @@ static void __attribute__((noinline)) ctr_plain_vertices(
 #ifdef CTR_LATE
     if (ctr_late.active && ctr_late_copy(out,vertices,order,count,du,dv,alpha,stereo)) return;
 #endif
-    for (unsigned i=0; i<count; ++i, ++out) {
+    const unsigned stride=pica_stride();
+    u8 *dst=(u8 *)out;
+    for (unsigned i=0; i<count; ++i, dst+=stride) {
         const G3dVertex *v=vertices+order[i];
         const float x=v->x, y=v->y, z=v->z, w=v->w, s=v->s, t=v->t;
         /* Little endian on ARM11. Replace the perspective byte with the
@@ -61,14 +63,21 @@ static void __attribute__((noinline)) ctr_plain_vertices(
         u32 color;
         memcpy(&color,&v->r,sizeof color);
         color=(color&0x00ffffffu)|(alpha<<24);
-        out->x=x*(1.f/4096);
-        out->y=y*(1.f/4096);
-        out->z=(z-w)*(1.f/8192);
-        out->w=w*(1.f/4096);
-        out->u=s*du;
-        out->v=1.f-t*dv;
-        out->right_x=stereo && v->ctr_perspective==1 && v->w>0 ? 1.f : 0.f;
-        memcpy(&out->r,&color,sizeof color);
+        /* Store the six common words directly. A temporary float array
+         * makes devkitARM spill and reload the whole vertex on ARM11. */
+        if (stride==sizeof(PicaVertex)) {
+            PicaVertex *q=(PicaVertex *)dst;
+            q->x=x*(1.f/4096); q->y=y*(1.f/4096);
+            q->z=(z-w)*(1.f/8192); q->w=w*(1.f/4096);
+            q->u=s*du; q->v=1.f-t*dv;
+            q->right_x=stereo && v->ctr_perspective==1 && v->w>0 ? 1.f : 0.f;
+        } else {
+            PicaMonoVertex *q=(PicaMonoVertex *)dst;
+            q->x=x*(1.f/4096); q->y=y*(1.f/4096);
+            q->z=(z-w)*(1.f/8192); q->w=w*(1.f/4096);
+            q->u=s*du; q->v=1.f-t*dv;
+        }
+        memcpy(dst+stride-4,&color,sizeof color);
     }
 }
 
@@ -81,6 +90,19 @@ static inline unsigned ctr_plain_corner(unsigned idx,unsigned base,u16 *remap,
         order[(*count)++]=idx;
     }
     return slot-1;
+}
+
+static inline void ctr_plain_run(PicaVertex *buffer,unsigned base,const G3dVertex *vertices,
+                                  const u16 *order,unsigned count,float du,float dv,
+                                  unsigned alpha,int stereo,int whole)
+{
+#ifdef CTR_QUAD_STREAM
+    if (ctr_battle_vertices.allow &&
+        ctr_battle_strip(base,vertices,order,count,du,dv,alpha,stereo,whole)) return;
+#else
+    (void)whole;
+#endif
+    ctr_plain_vertices(pica_at(buffer,base),vertices,order,count,du,dv,alpha,stereo);
 }
 
 static unsigned __attribute__((noinline)) ctr_plain_mesh(
@@ -119,13 +141,13 @@ static unsigned __attribute__((noinline)) ctr_plain_mesh(
         }
         if (count>252) {
             if (packed) ctr_compact_vertices(packed+used-count,g->verts,order,count,alpha,stereo,range);
-            else ctr_plain_vertices(buffer+used-count,g->verts,order,count,du,dv,alpha,stereo);
+            else ctr_plain_run(buffer,used-count,g->verts,order,count,du,dv,alpha,stereo,0);
             count=0;
         }
     } while (++i<g->n_polys);
     if (count) {
         if (packed) ctr_compact_vertices(packed+used-count,g->verts,order,count,alpha,stereo,range);
-        else ctr_plain_vertices(buffer+used-count,g->verts,order,count,du,dv,alpha,stereo);
+        else ctr_plain_run(buffer,used-count,g->verts,order,count,du,dv,alpha,stereo,used-count==base);
     }
     *nvertices=used;
     *nindices=end;

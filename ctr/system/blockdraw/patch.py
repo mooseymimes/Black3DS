@@ -31,11 +31,31 @@ def generated(src):
         return ctr_block_model_test(model);''')
 
 
+def mapper(src):
+    inc = '#include "system/blockdraw/edge.inc"'
+    if inc in src:
+        return src
+    anchor = "void FIELD_G3D_MAPPER_LayoutWindowClipped(FieldG3dMapper *mapper, const VecFx32 *focusPos, FieldG3dMapperCell *cells){"
+    src = once(src, anchor, inc + "\n" + anchor)
+    for i, marker in enumerate(("    for (winRow = 0; winRow < mapper->rows; winRow++) {",
+                                "    winRow = 0;")):
+        src = once(src, marker,
+                   f"    ctr_land_edge(mapper,focusPos->x,focusPos->z,firstCol,firstRow,{i});\n" + marker)
+    return src
+
+
 def configure(src):
     script = "${CTR_ROOT}/system/blockdraw/patch.py"
-    if script in src:
-        return src
     marker = "        set_source_files_properties(${copy} PROPERTIES"
+    if "system/blockdraw/patch.py --mapper" not in src:
+        src = once(src, marker, """        if(rel STREQUAL "src/game/ov021/field_g3d_mapper.c")
+            add_custom_command(OUTPUT ${copy} APPEND
+                COMMAND ${Python3_EXECUTABLE} ${CTR_ROOT}/system/blockdraw/patch.py --mapper ${copy}
+                DEPENDS ${CTR_ROOT}/system/blockdraw/patch.py)
+        endif()
+""" + marker)
+    if script + " --generated" in src:
+        return src
     return once(src, marker, '''        if(rel STREQUAL "src/game/ov010/field_g3d_map.c")
             add_custom_command(OUTPUT ${copy} APPEND
                 COMMAND ${Python3_EXECUTABLE} ${CTR_ROOT}/system/blockdraw/patch.py --generated ${copy}
@@ -104,7 +124,9 @@ def update(path, transform):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--generated":
+    if sys.argv[1] == "--mapper":
+        update(Path(sys.argv[2]), mapper)
+    elif sys.argv[1] == "--generated":
         update(Path(sys.argv[2]), generated)
     else:
         root = Path(sys.argv[1])

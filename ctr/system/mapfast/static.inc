@@ -56,11 +56,23 @@ static inline int ctr_map_pair_impl(NNSG3dRS *rs, u32 cmd, int mixed)
     rs->currentMat=id;
     rs->flag=(rs->flag|NNS_G3D_RSFLAG_CURRENT_MAT_VALID)&~NNS_G3D_RSFLAG_MAT_TRANSPARENT;
     if (r->flag&0x20) r->prmPolygonAttr&=~0x1f0000u;
-    u32 args[]={r->prmMatColor0,r->prmMatColor1,r->prmPolygonAttr,0x2b2a,
-                r->prmTexImage,r->prmTexPltt};
-    NNS_G3dGeBufferOP_N(0x293130,args,6);
+    CtrMapShape draw={{r->prmMatColor0,r->prmMatColor1,r->prmPolygonAttr,0x2b2a,
+                       r->prmTexImage,r->prmTexPltt},
+                      (const u8 *)shp+shp->ofsDisplayList,shp->sizeDisplayList};
+#ifdef CTR_NATIVE_MAP
+    /* A terrain model can mix an animated water material with many
+     * static buildings. This pair already passed the animation bit,
+     * callback and scratch-state checks. Submit only this pair before
+     * returning to the SDK for the next possibly animated material. */
+    if (mixed && CTR_NATIVE_MAP_ACTIVE && draw.bytes>=256 &&
+        (r->prmPolygonAttr&0x1f0000u)==0x1f0000u && (attr&15u) && ctr_map_try_run(&draw,1)) {
+        NNS_G3D_SBC_ADVANCE(rs,4);
+        return 1;
+    }
+#endif
+    NNS_G3dGeBufferOP_N(0x293130,draw.args,6);
     NNS_G3D_SBC_ADVANCE(rs,2);
-    NNS_G3dGeSendDL((const u32 *)((const u8 *)shp+shp->ofsDisplayList),shp->sizeDisplayList);
+    NNS_G3dGeSendDL(draw.list,draw.bytes);
     NNS_G3D_SBC_ADVANCE(rs,2);
     return 1;
 }

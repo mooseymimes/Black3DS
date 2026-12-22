@@ -53,20 +53,22 @@ def patch(root: Path) -> None:
     if '/* Retain one idle stream per path. */' not in source:
         edit("""            g_open[i].busy = 0;
             g_open[i].tick = ++g_open_tick;""", """            /* Retain one idle stream per path. */
-            unsigned waiting=0,victim=i;
+            unsigned waiting=0,live=0,victim=i,twin=0;
             for (unsigned j=0;j<OPEN_MAX_IDLE;++j) {
-                if (!g_open[j].fp || g_open[j].busy) continue;
+                if (!g_open[j].fp) continue;
+                ++live;
+                if (g_open[j].busy) continue;
                 ++waiting;
                 if (victim==i || g_open[j].tick<g_open[victim].tick) victim=j;
                 if (!strcmp(g_open[j].path,g_open[i].path)) {
-                    waiting=4;
+                    twin=1;
                     victim=j;
                     break;
                 }
             }
             g_open[i].busy = 0;
             g_open[i].tick = ++g_open_tick;
-            if (waiting>=4) {
+            if (twin || waiting>=ctr_idle_limit || (waiting>=4 && live>16)) {
                 char *old=g_open[victim].path;
                 FILE *old_fp=g_open[victim].fp;
                 memset(&g_open[victim],0,sizeof(g_open[victim]));
@@ -75,6 +77,14 @@ def patch(root: Path) -> None:
                 fclose(old_fp);
                 return;
             }""")
+    if 'static unsigned ctr_idle_limit' not in source:
+        anchor='/* A slot is done with its host file: it waits for the next open, or closes.\n'
+        edit(anchor,'''/* Every room change opens the same dozen archives. Outside battles, where
+ * few files are open at once, let more of them wait for the next one. The
+ * total stays below what an encounter already holds. */
+static unsigned ctr_idle_limit=4;
+
+'''+anchor)
     if 'const u32 ctr_capacity=' not in source:
         anchor = '    strcpy(copy, path);\n    bw_shared_lock();\n    for (i = 0; i < OPEN_MAX_IDLE; i++) {'
         edit(anchor,'''    strcpy(copy, path);
@@ -86,7 +96,31 @@ def patch(root: Path) -> None:
     for (i = 0; i < ctr_capacity; i++) {''')
     if 'void ctr_release_idle_archives(' not in source:
         anchor="/* Whether a file's bytes may be kept: it lies in the game's own data folder. */"
-        edit(anchor,'''void ctr_release_idle_archives(void)
+        edit(anchor,'''void ctr_idle_archives(unsigned limit)
+{
+    ctr_idle_limit=limit;
+    for (;;) {
+        unsigned waiting=0,victim=0;
+        FILE *fp=NULL;
+        char *path=NULL;
+        bw_shared_lock();
+        for (unsigned j=0;j<OPEN_MAX_IDLE;++j) {
+            if (!g_open[j].fp || g_open[j].busy) continue;
+            if (!waiting++ || g_open[j].tick<g_open[victim].tick) victim=j;
+        }
+        if (waiting>limit) {
+            fp=g_open[victim].fp;
+            path=g_open[victim].path;
+            memset(&g_open[victim],0,sizeof g_open[victim]);
+        }
+        bw_shared_unlock();
+        if (!fp) return;
+        fclose(fp);
+        free(path);
+    }
+}
+
+void ctr_release_idle_archives(void)
 {
     ctr_drop_idle_files();
 }

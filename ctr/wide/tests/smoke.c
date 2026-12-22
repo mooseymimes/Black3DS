@@ -1,6 +1,7 @@
 /* Run with tests/run.sh. Exercises GX submission, the real rasterizer,
  * G2D composition and the public presentation API without a game image. */
 #include "wide_internal.h"
+#include "measure.h"
 #include "dsmem.h"
 #include "g2d.h"
 #include "hw3d.h"
@@ -251,6 +252,45 @@ static void check_battle(void)
     puts("Battle stereo checked across 408 style/depth combinations and changing effects");
 }
 
+static void check_sunlight(void)
+{
+    /* Screen-space corners and relative W of a sloping light shaft.
+     * The higher corner starts well inside the widescreen left edge. */
+    G3dVertex v[4], ref[4];
+    const int x[4]={-7,131,146,43}, y[4]={103,108,-73,-75};
+    const int scale[4]={148,146,198,200};
+    for (int i=0;i<4;++i)
+        v[i]=(G3dVertex){.x=(x[i]-160)*3*scale[i],.y=(96-y[i])*4*scale[i],
+            .w=384*scale[i],.z=192*scale[i],.s=i==1 || i==2 ? 1024 : 0,
+            .t=i<2 ? 1024 : -1024,.ctr_perspective=1};
+    memcpy(ref,v,sizeof v);
+    u32 indices[4]={0,1,2,3};
+    G3dPoly p={.count=4,.teximage=0x19ba1234,.attr=0x021f8081};
+    G3dGeom g={.verts=v,.n_verts=4,.polys=&p,.n_polys=1,.idx=indices,.n_idx=4};
+    p.teximage^=0x10000;
+    ctr_extend_sunlight(&g);
+    assert(!memcmp(v,ref,sizeof v));
+    p.teximage^=0x10000;
+    indices[3]=2;
+    ctr_extend_sunlight(&g);
+    assert(!memcmp(v,ref,sizeof v));
+    indices[3]=3;
+    p.attr=0x02078081; /* animated alpha */
+    ctr_extend_sunlight(&g);
+    for (int i=0;i<2;++i) {
+        G3dVertex *a=v+3*i,*b=v+1+i;
+        assert(!memcmp(b,ref+1+i,sizeof *b));
+        assert(128LL*a->x < -164LL*a->w && a->s==-512);
+        /* s=0 still intersects the original left edge, including depth. */
+        assert(2*a->x+b->x==3*ref[3*i].x && 2*a->y+b->y==3*ref[3*i].y);
+        assert(2*a->w+b->w==3*ref[3*i].w && 2*a->z+b->z==3*ref[3*i].z);
+    }
+    memcpy(ref,v,sizeof v);
+    ctr_extend_sunlight(&g);
+    assert(!memcmp(v,ref,sizeof v));
+    puts("Sunlight reaches the stereo margin and preserves the original flare");
+}
+
 static void check_effects(void)
 {
     G3dVertex v[4];
@@ -367,6 +407,27 @@ static void check_pica(void)
     field=0;
 }
 
+/* One open side is enough in the field engine, and only there. */
+static void room_views(void)
+{
+    extern int ctr_rooms;
+    const unsigned was_field=field,was_battle=battle;
+    assert(ctr_rooms);
+    for (unsigned i=0;i<64;++i) {
+        const int left=i&1,right=(i>>1)&1,deep=(i>>2)&1;
+        field=(i>>3)&1; battle=(i>>4)&1 ? 3 : 0; ctr_rooms=(i>>5)&1;
+        CtrViewStats s={.sum=8*40960,.n=8,.closest=40960,.farthest=deep ? 81920 : 40961,
+                        .left=left,.right=right};
+        const int expected=deep && ((left && right) ||
+            ((left || right) && field && !battle && ctr_rooms));
+        assert(ctr_view_accepts(&s)==expected);
+        assert(!!ctr_view_finish(&s)==expected);
+        s.n=0;
+        assert(!ctr_view_finish(&s));
+    }
+    ctr_rooms=1; field=was_field; battle=was_battle;
+}
+
 int main(void)
 {
     bw_ds_reset();
@@ -432,7 +493,9 @@ int main(void)
     check_styles();
     check_battle();
     check_effects();
+    check_sunlight();
     check_pica();
+    room_views();
     puts("3DS widescreen and stereo GX smoke test passed");
     return 0;
 }

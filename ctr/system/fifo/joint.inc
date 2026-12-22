@@ -93,7 +93,9 @@ static void ctr_joint_record(const CtrMesh *m,u32 base,const G3dMtx *entry,
 
 static int ctr_joint_begin(void)
 {
-    ctr_joint.old=ctr_joint.uploaded;
+    static int last_mono;
+    ctr_joint.old=last_mono==pica_mono_stream ? ctr_joint.uploaded : 0;
+    last_mono=pica_mono_stream;
     ctr_joint.uploaded=0;
     return ctr_joint.n && !ctr_skin.n;
 }
@@ -135,9 +137,10 @@ static int ctr_joint_stage(const G3dGeom *g,u32 *at,PicaVertex *buffer,
     if (!hit) {
         for (u32 j=0;j<m->count;++j) {
             const CtrPoint *v=m->points+j;
-            buffer[*used+j]=(PicaVertex){
-                v->x*(1.f/4096),v->y*(1.f/4096),v->z*(1.f/4096),1.f,
-                v->s*du,1.f-v->t*dv,3*d->map[v->slot],v->r,v->g,v->b,31};
+            const float row=3*d->map[v->slot];
+            pica_store(buffer,*used+j,(PicaVertex){
+                v->x*(1.f/4096),v->y*(1.f/4096),v->z*(1.f/4096),pica_mono_stream ? row : 1.f,
+                v->s*du,1.f-v->t*dv,row,v->r,v->g,v->b,31});
         }
         ctr_joint.gpu[slot].mesh=m;
         ctr_joint.gpu[slot].base=*used;

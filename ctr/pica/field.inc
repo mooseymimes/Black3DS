@@ -1,4 +1,4 @@
-/* Direct 320x192 or 400x240 views on the same 512² GPU texture. No transfer to the
+/* Direct 320x192 or 400x240 views on the same 512Â² GPU texture. No transfer to the
  * game's frame buffers unless diagnostics request one or an LCD draw fails. */
 extern int ctr_wants_pixels(void);
 extern unsigned ctr_native_res;
@@ -24,6 +24,7 @@ static struct {
     PicaSurface sprites, back;
     u8 objects[256*192], palette[512];
     u8 mask[256*192/8];
+    u16 colors[256];
     int valid, mixed;
     C3D_Tex *planes[3], *obj, *rear;
 } combat;
@@ -63,32 +64,48 @@ static int battle_upload(const PicaBattle *b)
         if (!combat.back.valid && !make_surface(&combat.back,0,0)) return 0;
         combat.rear=&combat.back.tex;
     }
-    if (combat.valid && combat.mixed==!!b->behind &&
-        (!b->behind || !memcmp(combat.mask,b->behind,sizeof combat.mask)) &&
-        !memcmp(combat.objects,b->obj,sizeof combat.objects) &&
-        !memcmp(combat.palette,b->palette,sizeof combat.palette)) return 1;
-    combat.mixed=!!b->behind;
-    if (b->behind) memcpy(combat.mask,b->behind,sizeof combat.mask);
-    memcpy(combat.objects,b->obj,sizeof combat.objects);
-    memcpy(combat.palette,b->palette,sizeof combat.palette);
-    u16 colors[256]={0};
-    for (unsigned i=1;i<256;++i)
-        colors[i]=pica_5551(b->palette[2*i]|b->palette[2*i+1]<<8);
-    u16 *dst= combat.obj->data;
-    if (combat.rear) {
-        u16 *rear=combat.rear->data;
-        for (unsigned y=0;y<192;++y) for (unsigned x=0;x<256;++x) {
-            const unsigned i=y*256+x, at=tile_offset(x,y);
-            const int back=b->behind[i>>3]&(1u<<(i&7));
-            const u16 rgba=colors[b->obj[i]];
-            dst[at]=back ? 0 : rgba;
-            rear[at]=back ? rgba : 0;
+    /* The filtered path composites OBJs before scaling. A change to a
+     * moving cursor or the priority mask only invalidates its 8-line
+     * Morton bands. The direct-quad path shares the sprite allocation
+     * and clears combat.valid, forcing a full refresh on a mode change. */
+    const int full=!combat.valid || combat.mixed!=!!b->behind ||
+                   memcmp(combat.palette,b->palette,sizeof combat.palette);
+    if (full) {
+        if (b->behind) memcpy(combat.mask,b->behind,sizeof combat.mask);
+        for (unsigned i=1;i<256;++i)
+            combat.colors[i]=pica_5551(b->palette[2*i]|b->palette[2*i+1]<<8);
+        memcpy(combat.palette,b->palette,sizeof combat.palette);
+    }
+    u16 *dst=combat.obj->data,*rear=combat.rear ? combat.rear->data : NULL;
+    unsigned first=24,end=0;
+    for (unsigned row=0;row<24;++row) {
+        const unsigned start=row*2048;
+        const u8 *src=b->obj+start;
+        u8 *old=combat.objects+start;
+        int dirty=full;
+        if (!full && b->behind && memcmp(combat.mask+row*256,b->behind+row*256,256)) {
+            memcpy(combat.mask+row*256,b->behind+row*256,256);
+            dirty=1;
         }
-        flush_overlay(rear);
-    } else for (unsigned y=0;y<192;++y)
-        for (unsigned x=0;x<256;++x)
-            dst[tile_offset(x,y)]=colors[b->obj[y*256+x]];
-    flush_overlay(dst);
+        if (!dirty && !memcmp(old,src,2048)) continue;
+        memcpy(old,src,2048);
+        if (!end) first=row;
+        end=row+1;
+        for (unsigned y=row*8;y<(row+1)*8;++y) for (unsigned x=0;x<256;++x) {
+            const unsigned i=y*256+x, at=tile_offset(x,y);
+            const u16 rgba=combat.colors[b->obj[i]];
+            if (rear) {
+                const int back=b->behind[i>>3]&(1u<<(i&7));
+                dst[at]=back ? 0 : rgba;
+                rear[at]=back ? rgba : 0;
+            } else dst[at]=rgba;
+        }
+    }
+    if (end) {
+        flush_overlay(dst,first,end);
+        if (rear) flush_overlay(rear,first,end);
+    }
+    combat.mixed=!!b->behind;
     combat.valid=1;
     return 1;
 }
@@ -261,15 +278,40 @@ static void field_end(unsigned views)
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
 }
 
+/* The viewport is bottom-origin. Storage and the LCD transfer both
+ * start at row zero, with the right eye immediately after the left.
+ * Clear only whole tile rows, plus one guard tile for edge filtering.
+ * Leave the draw target and its texture coordinates at the full size. */
+static void field_clear(C3D_RenderTarget *rt,unsigned views,u32 color)
+{
+    C3D_FrameBuf active=rt->frameBuf;
+    const unsigned rows=views*field.height+8;
+    if (!active.block32 && !(rows&7) && rows<active.height) {
+        if (ctr_collect) field_clear_saved+=(active.height-rows)*active.width*8/1024;
+        active.height=rows;
+    }
+    C3D_FrameBufClear(&active,C3D_CLEAR_ALL,color,0);
+}
+
 int pica_direct(unsigned used,unsigned views,unsigned backdrop,
                 const PicaTileLayer *hud,const PicaTileLayer *text,unsigned alpha,int shade,
                 const PicaBattle *battle,unsigned master)
 {
     if (scene.width!=320 || (views!=1 && views!=2) ||
         scene.height!=192*views || !field_init()) return 0;
-    C3D_Tex *front=hud ? tile_texture(&fx.bg[0],hud) : NULL;
-    C3D_Tex *rear=text ? tile_texture(&fx.bg[1],text) : NULL;
-    if ((hud && !front) || (text && !rear) || (battle && !battle_upload(battle))) return 0;
+    C3D_Tex *front=NULL,*rear=NULL;
+    const int opaque=(master&31)==16;
+    /* Resolve CPU-side draw state while the previous queue can still
+     * be busy. A solid fade needs neither HUD data nor material uploads.
+     * Texture, map and sprite caches validate their live sources on the
+     * next visible draw, including changes during the fade. */
+    if (!opaque) {
+        if (hud) front=tile_texture(&fx.bg[0],hud);
+        if (text) rear=tile_texture(&fx.bg[1],text);
+        if ((hud && !front) || (text && !rear) || (battle && !battle_upload(battle))) return 0;
+        battle_prepare_draw();
+        pica_prepare_textures();
+    }
     if (!C3D_FrameBegin(0)) return 0;
     C3D_RenderTarget *rt=field.image.rt;
     /* Latch dimensions with this frame so a menu change cannot alter a
@@ -278,13 +320,13 @@ int pica_direct(unsigned used,unsigned views,unsigned backdrop,
     field.height=ctr_native_res ? 240 : 192;
     if (ctr_collect && field.width==400) ++ctr_native_frames;
     if (master && ctr_collect) ++ctr_gpu_fades;
-    if ((master&31)==16) {
-        C3D_RenderTargetClear(rt,C3D_CLEAR_ALL,(master>>14)==1 ? 0xffffffffu : 0xffu,0);
+    if (opaque) {
+        field_clear(rt,views,(master>>14)==1 ? 0xffffffffu : 0xffu);
         C3D_FrameDrawOn(rt);
         field_end(views);
         return views;
     }
-    C3D_RenderTargetClear(rt,C3D_CLEAR_ALL,scene.clear,0);
+    field_clear(rt,views,scene.clear);
     C3D_FrameDrawOn(rt);
     C3D_AlphaTest(true,GPU_GREATER,scene.alpha);
     flush_geometry(used);

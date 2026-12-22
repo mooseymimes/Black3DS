@@ -3,7 +3,9 @@
 #include <math.h>
 #include <stdio.h>
 #include "gx.c"
+#define CTR_TEST_MONO
 #include "pica/pica.h"
+int pica_mono_stream;
 
 #define CTR_SKIN
 #define CTR_JOINT
@@ -28,6 +30,13 @@ int pica_skin_batch(const int *pose,unsigned count,int depth)
     assert(count==3 && depth==-2048);
     for (unsigned i=0;i<24;++i) {
         const PicaVertex *p=points+i;
+        PicaVertex object;
+        if (pica_mono_stream) {
+            PicaMonoVertex m;
+            memcpy(&m,(const u8 *)points+i*sizeof m,sizeof m);
+            object=(PicaVertex){m.x,m.y,m.z,1,m.u,m.v,m.w,m.r,m.g,m.b,m.a};
+            p=&object;
+        }
         const G3dVertex *v=g_hw.geom.verts+i;
         assert(p->right_x==3*(i/8) && p->a==31);
         const int *c=pose+16*(i/8);
@@ -108,6 +117,12 @@ int main(void)
     for (unsigned i=1;i<5;++i) draw(120+i,i);
     draw(125,0);
     assert(ctr_skin_reused==119*24);
+    for (int i=0;i<40;i++) {
+        pica_mono_stream=(i&2)==0;
+        unsigned before=ctr_skin_reused;
+        draw(126+i,0);
+        assert(ctr_skin_reused==before+(i&1)*24);
+    }
     fx32 coefficients[16]={0};
     coefficients[0]=4097; coefficients[12]=1;
     assert(!ctr_joint_exact(coefficients,0xffff));
@@ -115,5 +130,5 @@ int main(void)
     assert(ctr_joint_exact(coefficients,0xffff));
     g3d_geom_free(&g_hw.geom);
     free(ctr_mesh_pool);
-    puts("Checked 120 three-matrix poses, resident reuse, exactness and fallback guards.");
+    puts("Checked three-matrix poses, 20 mono/stereo changes, reuse, exactness and fallback guards.");
 }

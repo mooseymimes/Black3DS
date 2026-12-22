@@ -51,23 +51,37 @@ int gx_menu_buffers(MenuLayers *layers,unsigned dual,unsigned sprites)
         MenuLayers *p=layers+i;
         if (!menu_texture(t->base,0) ||
             ((dual>>i)&1 && (!menu_texture(t->base+1,0) || !menu_texture(&t->mask,1))) ||
-            ((sprites>>i)&1 && !menu_texture(&t->objects,0))) return 0;
+            (p->gx && !menu_texture(&t->objects,0))) return 0;
         p->base[0]=t->base[0].data;
         p->base[1]=t->base[1].data;
         p->mask=t->mask.data;
-        p->sprites=((sprites>>i)&1) ? t->objects.data : NULL;
+    }
+    /* Both base layers and the GX foreground take precedence. An
+     * optional independent cursor layer must never evict scene data. */
+    for (unsigned i=0;i<2;++i) if ((sprites>>i)&1) {
+        C3D_Tex *t=&menu_tex[i].objects;
+        if (!t->data && linearSpaceFree()>=1024*1024 &&
+            C3D_TexInit(t,256,256,GPU_RGBA8)) {
+            C3D_TexSetFilter(t,GPU_NEAREST,GPU_NEAREST);
+            C3D_TexSetWrap(t,GPU_REPEAT,GPU_REPEAT);
+        }
+        layers[i].sprites=t->data;
     }
     return 1;
 }
 
-static unsigned menu_flush(void *pixels,unsigned bits)
+static unsigned menu_flush(MenuLayers *p,void *pixels,const unsigned *columns,unsigned rows)
 {
-    if (!bits) return 0;
-    unsigned first=__builtin_ctz(bits), last=32-__builtin_clz(bits);
-    /* Texture rows are in 8x8 Morton blocks. One flush per surface avoids
-     * a system call for each edited row of a moving cursor. */
-    GSPGPU_FlushDataCache((u8 *)pixels+8192*first,(last-first)*8192);
-    return last-first;
+    MenuSpan ranges[2];
+    unsigned count=menu_spans(columns,rows,ranges),tiles=0;
+    for (unsigned i=0;i<count;++i) {
+        unsigned n=ranges[i].end-ranges[i].first;
+        GSPGPU_FlushDataCache((u8 *)pixels+256*ranges[i].first,256*n);
+        tiles+=n;
+    }
+    p->flushed_tiles+=tiles;
+    p->flush_calls+=count;
+    return (tiles+31)/32;
 }
 
 static void menu_quad(C3D_Tex *tex,unsigned first)
@@ -80,6 +94,8 @@ static void menu_draw_screen(const MenuLayers *p, MenuTextures *t,unsigned mask_
 {
     C3D_AlphaTest(false,GPU_ALWAYS,0);
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+    /* Reset the TEV constant used by a fade on the other LCD. */
+    lcd_channels(false);
     if (p->fill) {
         C3D_TexEnv *env=C3D_GetTexEnv(0);
         C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,0,0);
@@ -105,11 +121,23 @@ static void menu_draw_screen(const MenuLayers *p, MenuTextures *t,unsigned mask_
         if (p->gx) menu_quad(&fx.world.tex,0);
         if (p->objects) menu_quad(&t->objects,0);
     }
+    if (p->master) {
+        /* The same final blend as the wide field pass. A fade-only
+         * change needs no tile decode or surface transfer from the CPU. */
+        C3D_AlphaTest(false,GPU_ALWAYS,0);
+        C3D_TexEnv *env=C3D_GetTexEnv(0);
+        C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,0,0);
+        C3D_TexEnvColor(env,(p->master>>14)==1 ? 0xffffffffu : 0xff000000u);
+        C3D_BlendingColor((((p->master&31)*255u+8u)/16u)<<24);
+        C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_CONSTANT_ALPHA,
+                       GPU_ONE_MINUS_CONSTANT_ALPHA,GPU_ZERO,GPU_ONE);
+        C3D_DrawArrays(GPU_TRIANGLES,0,6);
+    }
 }
 
-/* Both LCDs share the existing colour target. Consume the first display
- * transfer before drawing the second one, then overlap the final transfer
- * with audio until gx_lcd_finish. No writes to either screen on failure. */
+/* Draw both screens before queuing either transfer when two scratch
+ * attachments are available. The one-target path must transfer the
+ * upper LCD before reusing its buffer for the lower screen. */
 int gx_menu_draw(MenuLayers *layers,unsigned upper,unsigned used,void *top,void *bottom)
 {
     if (!top || !bottom || top==bottom || !lcd_open() ||
@@ -128,23 +156,25 @@ int gx_menu_draw(MenuLayers *layers,unsigned upper,unsigned used,void *top,void 
     lcd_quad(lcd.quads,0,0,1,1,0,0,256,192,256,256);
     for (unsigned i=0;i<2;++i) {
         MenuLayers *p=layers+i;
-        p->uploads=menu_flush(p->base[0],p->bands);
+        p->uploads=menu_flush(p,p->base[0],p->tiles,p->bands);
         if (p->dual || p->rolling) {
             if (p->rolling) {
                 if (p->mask_dirty) {
                     GSPGPU_FlushDataCache(p->base[1],4*65536);
                     p->uploads+=32;
+                    p->flushed_tiles+=1024; ++p->flush_calls;
                 }
             } else {
-                p->uploads+=menu_flush(p->base[1],p->bands);
+                p->uploads+=menu_flush(p,p->base[1],p->tiles,p->bands);
                 if (p->mask_dirty) {
                     GSPGPU_FlushDataCache(p->mask,65536);
                     p->uploads+=8;
+                    p->flushed_tiles+=256; ++p->flush_calls;
                 }
             }
             lcd_quad(lcd.quads+6+6*i,0,0,1,1,p->scroll_x,p->scroll_y,256,192,256,256);
         }
-        p->uploads+=menu_flush(p->sprites,p->obj_bands);
+        p->uploads+=menu_flush(p,p->sprites,p->obj_tiles,p->obj_bands);
     }
     GSPGPU_FlushDataCache(lcd.quads,18*sizeof(PicaVertex));
     C3D_FrameBufClear(&lcd.fb,C3D_CLEAR_COLOR,0,0);
@@ -158,11 +188,13 @@ int gx_menu_draw(MenuLayers *layers,unsigned upper,unsigned used,void *top,void 
     C3D_FVUnifSet(GPU_VERTEX_SHADER,eye_uniform,1,0,0,0);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
-    lcd_channels(false);
     menu_draw_screen(layers+upper,menu_tex+upper,6+6*upper);
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    lcd_transfer(top);
-    C3D_SetFrameBuf(&lcd.lower_fb);
+    const int paired=lcd.second_lower.colorBuf!=NULL;
+    if (!paired) {
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        lcd_transfer(top);
+    }
+    C3D_SetFrameBuf(paired ? &lcd.second_lower : &lcd.lower_fb);
     C3D_SetViewport(0,0,240,320);
     C3D_SetScissor(GPU_SCISSOR_DISABLE,0,0,240,320);
     menu_draw_screen(layers+!upper,menu_tex+!upper,6+6*!upper);
@@ -171,7 +203,10 @@ int gx_menu_draw(MenuLayers *layers,unsigned upper,unsigned used,void *top,void 
     lcd.queued_transfer=C3Di_RenderQueueWaitDone!=NULL;
     if (lcd.queued_transfer) {
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
-        lcd_transfer_height(lcd.pending,320);
+        if (paired) {
+            lcd_transfer(top);
+            lcd_transfer_from(lcd.second_lower.colorBuf,lcd.pending,320);
+        } else lcd_transfer_height(lcd.pending,320);
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     C3D_SetBufInfo(&orig);

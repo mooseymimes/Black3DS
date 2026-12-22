@@ -6,6 +6,35 @@ typedef struct {
     float x,y,z,w, u,v,right_x;
     unsigned char r,g,b,a;
 } PicaVertex;
+/* Only single-eye wide draws can omit right_x. A joint vertex uses its
+ * constant W lane for the pose row and restores W=1 in the same shader.
+ * Clip-space vertices keep all four coordinates, full UVs and RGBA. */
+typedef struct {
+    float x,y,z,w,u,v;
+    unsigned char r,g,b,a;
+} PicaMonoVertex;
+_Static_assert(sizeof(PicaMonoVertex)==28 && sizeof(PicaVertex)==32,"PICA stream strides");
+#if (defined(__3DS__) && !defined(BLACK3DS_EXPERIMENTAL_PACKED)) || defined(CTR_TEST_MONO)
+#define CTR_MONO_STREAM
+extern int pica_mono_stream;
+void pica_mono_begin(void);
+#else
+#define pica_mono_stream 0
+#endif
+static inline unsigned pica_stride(void)
+{
+    return pica_mono_stream ? sizeof(PicaMonoVertex) : sizeof(PicaVertex);
+}
+static inline PicaVertex *pica_at(PicaVertex *base,unsigned i)
+{
+    return (PicaVertex *)((unsigned char *)base+i*pica_stride());
+}
+static inline void pica_store(PicaVertex *base,unsigned i,PicaVertex v)
+{
+    if (pica_mono_stream)
+        ((PicaMonoVertex *)base)[i]=(PicaMonoVertex){v.x,v.y,v.z,v.w,v.u,v.v,v.r,v.g,v.b,v.a};
+    else base[i]=v;
+}
 typedef struct {
     /* Four little-endian signed pairs. PICA restores the bias on the
      * lower halves. The sixth alpha bit gates parallax per vertex. */
@@ -39,6 +68,9 @@ void pica_skin_prefix(unsigned nvertices, unsigned nindices, int changed);
  * last surface. Tail data is flushed at write time, even on skipped swaps. */
 int pica_rigid_available(void);
 int pica_rigid_batch(float x, float y, float z, float w, float du, float dv);
+enum { PICA_CELL_DRAWS=16 };
+unsigned short *pica_battle_indices(unsigned short *normal,unsigned polygons);
+void pica_battle_end(unsigned translated,unsigned kept,unsigned deferred,unsigned prefix);
 void pica_rigid_flush(unsigned first, unsigned count);
 static inline int pica_batch(const unsigned char *rgba,unsigned tw,unsigned th,
                              unsigned long long hash,unsigned wrap,unsigned attr,
@@ -62,6 +94,22 @@ typedef struct {
     unsigned n;
     PicaObj item[128];
 } PicaObjBatch;
+/* Static scenery keeps its 16-bit object coordinates and raw texel UVs.
+ * pica_object_mesh returns a slot, and storage to fill on its first use. */
+typedef struct {
+    short x,y,z,w,s,t;
+    unsigned char r,g,b,a;
+} PicaObjectVertex;
+_Static_assert(sizeof(PicaObjectVertex)==16,"PICA object stride");
+int pica_object_ready(void);
+void pica_object_begin(void);
+void pica_object_cancel(void);
+int pica_object_mesh(const void *mesh,unsigned arena,unsigned colors,unsigned vertices,unsigned indices,
+                     PicaObjectVertex **v,unsigned short **e,unsigned *base);
+void pica_object_flush(int slot);
+/* Four rows for X, Y, (Z-W)/2 and W, then the UV scale and offset. */
+int pica_object_batch(int slot,const unsigned char *rgba,unsigned tw,unsigned th,unsigned long long hash,
+                      unsigned wrap,unsigned attr,const float *row);
 int pica_sprint_ready(void);
 typedef struct {
     PicaTileLayer bg[3];

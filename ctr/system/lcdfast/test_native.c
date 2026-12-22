@@ -19,6 +19,8 @@ void eidos_prof_end(int phase,unsigned long long t0) { (void)phase; (void)t0; }
 enum { REQUIRED, OPTIONAL, REJECT, NO_BUFFERS, NO_SCENE, NO_DISPLAY, NO_SUBMIT };
 #ifdef NATIVE_TEST
 static void read_fixture(G2dHwState *out) { *out=fixture; }
+static unsigned built[8];
+#define MENU_BUILD(what) (++built[what])
 #define g2d_hw_state_from_dsmem read_fixture
 #include "system/lcdfast/native.inc"
 #undef g2d_hw_state_from_dsmem
@@ -31,9 +33,10 @@ typedef struct {
 } TestTextures;
 static TestTextures source[2], visible[2];
 static u8 lcd[2][4*SCREEN_PX];
-static unsigned policy, submitted, dual, mask_uploads, bands, objects;
+static unsigned policy, omit_optional, submitted, dual, mask_uploads, bands, objects;
 static unsigned matched, rejected, failed, no_upload, partial, selectors;
 
+int ctr_weather_active(void) { return 0; }
 int ctr_menu_allowed(void) { return policy!=NO_DISPLAY; }
 int ctr_menu_scene(unsigned *used)
 {
@@ -52,7 +55,7 @@ int gx_menu_buffers(MenuLayers *p,unsigned masks,unsigned sprites)
             p[i].base[1]=source[i].base[1];
             p[i].mask=source[i].mask;
         }
-        if ((sprites>>i)&1) p[i].sprites=source[i].sprites;
+        if (((sprites>>i)&1) && (p[i].gx || !omit_optional)) p[i].sprites=source[i].sprites;
     }
     return 1;
 }
@@ -65,13 +68,22 @@ static unsigned swizzle(unsigned x,unsigned y)
     return offset;
 }
 
-static void upload(unsigned *out,const unsigned *src,unsigned bits)
+static unsigned uploaded_tiles,previous_tiles,sprite_frames;
+static unsigned fade_limit[2],max_fade_error;
+static void upload(unsigned *out,const unsigned *src,const unsigned *columns,unsigned bits)
 {
     assert(!(bits>>24));
     if (!bits) return;
-    /* The real presentation flush includes any intervening clean bands. */
-    unsigned first=__builtin_ctz(bits),last=32-__builtin_clz(bits);
-    memcpy(out+first*2048,src+first*2048,(last-first)*8192);
+    MenuSpan ranges[2];
+    unsigned n=menu_spans(columns,bits,ranges);
+    assert(n && n<=2 && src);
+    previous_tiles+=32*(32-__builtin_clz(bits)-__builtin_ctz(bits));
+    for (unsigned i=0;i<n;i++) {
+        unsigned first=ranges[i].first,end=ranges[i].end;
+        assert(first<end && end<=768 && (!i || first>ranges[i-1].end));
+        memcpy(out+first*64,src+first*64,(end-first)*256);
+        uploaded_tiles+=end-first;
+    }
 }
 
 int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
@@ -82,6 +94,7 @@ int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
         TestTextures *t=visible+i;
         const MenuLayers *v=p+i;
         u8 *dst=lcd[i^upper];
+        fade_limit[i^upper]=v->master && (v->master&31)<16 && !v->fill;
         bands|=v->bands|v->obj_bands;
         dual|=v->dual<<i;
         mask_uploads|=v->mask_dirty<<i;
@@ -94,12 +107,13 @@ int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
             continue;
         }
         if (v->rolling && v->mask_dirty) memcpy(t->base[1],v->base[1],sizeof t->base[1]);
-        upload(t->base[0],v->base[0],v->bands);
+        sprite_frames+=v->sprite_only;
+        upload(t->base[0],v->base[0],v->tiles,v->bands);
         if (v->dual) {
-            upload(t->base[1],v->base[1],v->bands);
+            upload(t->base[1],v->base[1],v->tiles,v->bands);
             if (v->mask_dirty) memcpy(t->mask,v->mask,65536);
         }
-        upload(t->sprites,v->sprites,v->obj_bands);
+        upload(t->sprites,v->sprites,v->obj_tiles,v->obj_bands);
         for (unsigned y=0;y<192;++y) for (unsigned x=0;x<256;++x) {
             unsigned at=4*(256*y+x),addr=swizzle(x,y);
             unsigned a=v->dual ? t->mask[swizzle((x+v->scroll_x)&255,(y+v->scroll_y)&255)] : 0;
@@ -113,6 +127,11 @@ int ctr_menu_submit(MenuLayers *p,unsigned upper,unsigned vertices)
                 continue;
             }
             for (unsigned k=0;k<4;++k) dst[at+k]=(u8)(color>>(24-8*k));
+        }
+        if (v->master) {
+            unsigned k=(255u*(v->master&31)+8)/16, color=v->master>>14==1 ? 255 : 0;
+            for (unsigned j=0;j<4*SCREEN_PX;j++) if ((j&3)!=3)
+                dst[j]=(dst[j]*(255-k)+color*k+127)/255;
         }
     }
     return 1;
@@ -142,6 +161,20 @@ static void check(const char *name,unsigned frame,unsigned mode,unsigned clean_p
     partial+=bands && bands!=0xffffff;
     for (unsigned i=0;i<2;++i) {
         if (!memcmp(lcd[i],expected_lcd[i],sizeof lcd[i])) continue;
+        if (fade_limit[i]) {
+            /* PICA interpolates 8-bit channels. Eidos first converts
+             * through the DS 6-bit brightness unit. Bound only those
+             * intermediate fade frames. All endpoints must be exact. */
+            unsigned worst=0;
+            for (unsigned j=0;j<sizeof lcd[i];j++) {
+                int d=(int)lcd[i][j]-(int)expected_lcd[i][j];
+                if (d<0) d=-d;
+                if ((j&3)==3) assert(!d);
+                if ((unsigned)d>worst) worst=d;
+            }
+            if (worst>max_fade_error) max_fade_error=worst;
+            if (worst<=8) continue;
+        }
         unsigned pos=0;
         while (lcd[i][pos]==expected_lcd[i][pos]) ++pos;
         if (failed<24)
@@ -370,6 +403,86 @@ static void dex_tests(void)
     check("dex resume",46,REQUIRED,0);
 }
 
+static void mosaic_tests(void)
+{
+    setup(1);
+    draw_model(5);
+    for (unsigned i=0;i<42;++i) {
+        unsigned m=i%7, grid=m==6 ? 0xff : m*0x21;
+        regs[12]=(regs[12]&~64)|((i%9) ? 64 : 0);
+        regs[0x100a]|=64;
+        regs[0x100c]|=64;
+        regs[REG_MOSAIC]=grid;
+        regs[REG_SUB_BASE+REG_MOSAIC]=grid;
+        if (i%7==1) {
+            set_reg(0x18,(i&511)|((511-i)<<16));
+            set_reg(0x1014,(i<<16)|213);
+            bgdata[1][0x6800+2*i]^=3;
+        }
+        if (i%5==1) attrs[2]=7*i;
+        check("Summary mosaic",i,REQUIRED,0);
+        if (m==3) check("Summary mosaic held",i,REQUIRED,1);
+    }
+    regs[REG_MOSAIC]=regs[REG_SUB_BASE+REG_MOSAIC]=0;
+    check("Summary mosaic exit",42,REQUIRED,0);
+}
+
+static void cursor_tests(void)
+{
+    setup(1);
+    draw_model(2);
+    for (unsigned i=0;i<256;i++) attrs[8*i+1]=2;
+    attrs[1]=0;
+    attrs[0]=88;
+    attrs[2]=12;
+    attrs[3]=0;
+    attrs[5]=0;
+    check("cursor start",0,REQUIRED,0);
+#ifdef NATIVE_TEST
+    unsigned original=sprite_frames;
+#endif
+    for (unsigned i=0;i<32;i++) {
+        attrs[2]=(i*7+13)&255;
+        if (i&1) palettes[514]^=0x3c;
+        check("cursor step",i,REQUIRED,0);
+    }
+#ifdef NATIVE_TEST
+    assert(sprite_frames-original==32);
+#endif
+    for (unsigned i=0;i<12;i++) {
+        attrs[5]=(i%3)*4;
+        attrs[1]=(i&2) ? 2 : 0;
+        check("cursor priority",i,REQUIRED,0);
+    }
+    attrs[1]=2;
+    check("fade baseline",0,REQUIRED,0);
+    for (unsigned i=1;i<=15;++i) {
+        set_reg(0x6c,0x4000|i);
+        set_reg(0x106c,0x8000|i);
+        check("GPU master",i,REQUIRED,1);
+    }
+    set_reg(0x6c,0); set_reg(0x106c,0);
+    check("fade end",16,REQUIRED,1);
+}
+
+static void split_tests(void)
+{
+    /* Exercise a low-linear-memory path, followed by a later allocation
+     * without a change to the game's input state. */
+    setup(1);
+    draw_model(4);
+    for (unsigned i=0;i<40;i++) {
+#ifdef NATIVE_TEST
+        omit_optional=(i/5)&1;
+#endif
+        if (i%5) attrs[1026]+=11;
+        check("optional sprites",i,REQUIRED,0);
+    }
+#ifdef NATIVE_TEST
+    omit_optional=0;
+#endif
+    check("optional sprites restored",40,REQUIRED,0);
+}
 static void guard_tests(void)
 {
     setup(1);
@@ -389,7 +502,7 @@ static void guard_tests(void)
     regs[12]^=64;
     regs[REG_MOSAIC]=0x22;
     const unsigned reject[][2]={
-        {0,128},{0,1},{0x1001,32},{8,1},{16,1},{12,64},{0x1008,128},{0x1050,128},{0x6c,0x4008}
+        {0,128},{0,1},{0x1001,32},{8,1},{16,1},{14,64},{0x1008,128},{0x1050,128}
     };
     for (unsigned i=0;i<sizeof reject/sizeof *reject;++i) {
         regs[reject[i][0]]^=reject[i][1]&255;
@@ -412,19 +525,144 @@ static void guard_tests(void)
     check("recovered",1,REQUIRED,0);
 }
 
+static void call_tests(void)
+{
+    setup(1);
+    static u8 extra[131072],ext[2][8192];
+    for (unsigned i=8;i<16;i++) fixture.bg_page[0][i]=extra+(i-8)*16384;
+    for (unsigned k=0;k<2;k++) {
+        fixture.bg_extpal[0][2+k]=ext[k];
+        for (unsigned i=0;i<8192;i++) ext[k][i]=next_byte();
+    }
+    for (unsigned i=0;i<sizeof extra;++i) extra[i]=next_byte()&3 ? 0 : next_byte();
+    set_reg(0,0x40211f15);
+    set_reg(8,0x0c030f08);
+    set_reg(12,0x4e2a6d11);
+    set_reg(0x20,256); set_reg(0x24,256u<<16);
+    set_reg(0x30,256); set_reg(0x34,256u<<16);
+    set_reg(0x50,0x04101e41);
+    set_reg(0x1000,0x00011810);
+    set_reg(0x100c,0x0f030000);
+    set_reg(0x1050,0);
+    for (unsigned i=0;i<768;i++) {
+        put16(bgdata[0],0x6800+2*i,i|((i%4)<<10)|((i%16)<<12));
+        put16(bgdata[0],0x7000+2*i,1023-i|((i%3)<<10)|((i%15)<<12));
+    }
+    for (unsigned i=0;i<48;i++) {
+        set_reg(0x14,next_byte()|(next_byte()<<16));
+        if (i==4) attrs[1]=4;
+        if (i==6) set_reg(0xc,0x4e296d12);
+        if (i==8) ext[0][0x1ca1]^=173;
+        if (i==10) bgdata[0][0x10000+64*460]^=31;
+        if (i==12) bgdata[0][0x6803]^=24;
+        if (i==14) set_reg(0x10,0x10007);
+        if (i==16) palettes[14]^=31;
+        if (i==18) set_reg(0xc,0x4e2b4d1e);
+        if (i==20) attrs[2]+=32;
+        if (i==22) set_reg(0x6c,0x4003);
+        if (i==24) set_reg(0x6c,0);
+        if (i==28) set_reg(0x304,0);
+        if (i==30) set_reg(0x304,0x8000);
+#ifdef NATIVE_TEST
+        omit_optional=(i>=32 && i<42);
+#endif
+        check("call",i,i==43 ? NO_SUBMIT : REQUIRED,0);
+    }
+    check("call still",0,REQUIRED,0);
+#ifdef NATIVE_TEST
+    assert(!bands && !mask_uploads);
+#endif
+    set_reg(0x20,255); check("affine fallback",0,REJECT,0);
+    set_reg(0x20,256);
+    fixture.bg_extpal[0][3]=NULL; check("missing slot",0,REJECT,0);
+    fixture.bg_extpal[0][3]=ext[1]; check("slot restored",0,REQUIRED,0);
+    setup(1); check("back to summary",0,REQUIRED,0);
+}
+
+/* Change one kind of input at a time, and now and then several. Skipped
+ * layers or sprites must still give the reference picture, also when a page
+ * is unmapped in the very frame a new sprite replaces the input plan. */
+static void selective_tests(void)
+{
+    static u8 *pages[2][8];
+    for (unsigned layout=0;layout<4;++layout) {
+        setup(layout==0 || layout==3);
+        draw_model(layout);
+        if (layout==1) { set_reg(0x50,0); set_reg(0x1050,0); }
+        if (layout==2) {
+            set_reg(0,0x00211f10);
+            set_reg(8,0x1e091f00);
+            set_reg(12,0x1c1b1d12);
+            set_reg(0x50,0);
+            set_reg(0x1000,0x00219f10);
+            set_reg(0x1008,0x1e191f00);
+            set_reg(0x100c,0x1c1b1d12);
+            set_reg(0x1050,0x0a060844);
+            set_reg(0x104a,0x133f);
+            attrs[1025]=8;
+        }
+        for (unsigned en=0;en<2;++en) for (unsigned k=0;k<8;++k) pages[en][k]=(u8 *)fixture.bg_page[en][k];
+        check("selective start",layout,layout==3 ? OPTIONAL : REQUIRED,0);
+        for (unsigned i=0;i<150;++i) {
+            unsigned edits=(next_byte()%5) ? 1 : 1+next_byte()%4;
+            while (edits--) {
+                unsigned en=next_byte()&1, at=next_byte()|next_byte()<<8;
+                u8 *obj=attrs+en*1024+8*(next_byte()%20);
+                switch (next_byte()%10) {
+                case 0: case 1: case 2: palettes[en*1024+(at&511)]^=next_byte(); break;
+                case 3: palettes[en*1024+512+(at&511)]^=next_byte(); break;
+                case 4: obj[2]+=next_byte()&15; obj[0]+=next_byte()&7; break;
+                case 5: obj[4]=next_byte(); break;
+                case 6: objdata[en][at&8191]^=next_byte(); break;
+                case 7: {
+                    unsigned cnt=bw_rd16(regs+en*4096+8+2*(next_byte()&3));
+                    bgdata[en][((cnt>>8)&31)*2048+(at&2047)]^=next_byte()&3;
+                    break;
+                }
+                case 8: {
+                    unsigned cnt=bw_rd16(regs+en*4096+8+2*(1+(next_byte()&1)));
+                    bgdata[en][((cnt>>2)&15)*16384+32+(at&8191)]^=next_byte()&15;
+                    break;
+                }
+                default: {
+                    /* The layers' pages come and go, with or without a sprite. */
+                    unsigned page=(bw_rd16(regs+en*4096+10)>>2)&7;
+                    fixture.bg_page[en][page]=fixture.bg_page[en][page] ? NULL : pages[en][page];
+                    if (at&1) obj[4]=next_byte();
+                    break;
+                }
+                }
+            }
+            check("selective",layout*1000+i,OPTIONAL,0);
+        }
+    }
+}
+
 int main(void)
 {
     scroll_tests();
     standard_tests();
     blend_tests();
     dex_tests();
+    mosaic_tests();
+    cursor_tests();
+    split_tests();
     guard_tests();
+    call_tests();
+    selective_tests();
 #ifdef NATIVE_TEST
     assert(getchar()==EOF);
     printf("%u native LCD pairs matched Eidos, %u fallbacks, %u failures. "
            "%u dual selectors, %u unchanged, %u partial uploads.\n",
            matched,rejected,failed,selectors,no_upload,partial);
-    assert(selectors && no_upload && partial);
+    printf("%u foreground-only draws, %u tiles flushed versus %u for whole bands.\n",
+           sprite_frames,uploaded_tiles,previous_tiles);
+    printf("Rebuilt: unchanged %u, colours only %u, sprites %u, layers %u, both %u.\n",built[0],
+           built[MENU_COLORS],built[MENU_OBJS]+built[MENU_OBJS|MENU_COLORS],
+           built[MENU_BGS]+built[MENU_BGS|MENU_COLORS],built[MENU_BGS|MENU_OBJS]+built[MENU_REDO]);
+    assert(built[MENU_COLORS]>100 && built[MENU_OBJS]>50 && built[MENU_BGS]>50);
+    printf("Intermediate master fade peak difference %u/255.\n",max_fade_error);
+    assert(selectors && no_upload && partial && uploaded_tiles<previous_tiles);
     return failed!=0;
 #else
     return 0;

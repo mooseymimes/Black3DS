@@ -134,8 +134,9 @@ static int ctr_panel_draw(CtrPanel *s,const u16 *bg,unsigned bands,const u32 *im
         G2dColor c=bgr555(bw_rd16(s->pal+2*i));
         colors[i]=0xff000000u|c.r|((u32)c.g<<8)|((u32)c.b<<16);
     }
-    if (image) memcpy(s->rgba,image,4*SCREEN_PX);
-    else for (unsigned b=0;b<24;++b) if (bands&(1u<<b)) {
+    if (image) {
+        if ((const u8 *)image!=s->rgba) memcpy(s->rgba,image,4*SCREEN_PX);
+    } else for (unsigned b=0;b<24;++b) if (bands&(1u<<b)) {
         for (unsigned i=b*2048;i<(b+1)*2048;++i) {
             u32 px=colors[bg[i]&255];
             if (s->alpha && (bg[i]&0xf00)) px=ctr_menu_alpha(s->alpha,px,colors[bg[i]>>8]);

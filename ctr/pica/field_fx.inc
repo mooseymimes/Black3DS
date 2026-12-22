@@ -183,7 +183,7 @@ static const u8 *ctr_field_fx_texture(const CtrFieldFx *fx, const G3dPoly *p,
 static void ctr_field_fx_emit(const CtrFieldFx *fx, PicaVertex *buffer, PicaPacked *packed,
                               unsigned first, unsigned end)
 {
-    unsigned stride=packed ? sizeof(*packed) : sizeof(*buffer);
+    unsigned stride=packed ? sizeof(*packed) : pica_stride();
     u8 *data=packed ? (u8*)packed : (u8*)buffer;
     for (unsigned i=first; i<end; ++i) {
         u8 *rgb=data+(i+1)*stride-4;

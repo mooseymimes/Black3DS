@@ -10,12 +10,14 @@ extern int ctr_bench_reference;
 /* The field menu uses BG pages 0..1, Save uses 0..2. Both pulse the
  * highlight by changing palette entries. Track every eight-row band
  * containing an index, including the second source of a blend. */
-enum { CTR_FIELD_MENU=0x03, CTR_SAVE_PANEL=0x07 };
+enum { CTR_FIELD_MENU=0x03, CTR_SAVE_PANEL=0x07,
+       CTR_BATTLE_INTRO=0x3f, CTR_BATTLE_TEXT=0xf3, CTR_BATTLE_AFFINE=0xfe };
 static u32 ctr_highlight_bands[256];
 
 static int ctr_highlight_panel(unsigned layout)
 {
-    return layout==CTR_FIELD_MENU || layout==CTR_SAVE_PANEL;
+    return layout==CTR_FIELD_MENU || layout==CTR_SAVE_PANEL ||
+           layout==CTR_BATTLE_INTRO || layout==CTR_BATTLE_TEXT;
 }
 
 #include "system/summit.h"
@@ -34,10 +36,45 @@ static unsigned ctr_panel_pages(const u8 *oam)
     return 3;
 }
 
+/* Battle dialogue edits the on-screen tiles a few glyphs at a time.
+ * Before updating the snapshot, compare map entries and the selected
+ * character rows. Both battle layouts here have fixed 4bpp screen and
+ * character bases. Check every alias, including a partial scrolled row. */
+static unsigned ctr_hud_edits(const CtrSubImage *s,const G2dHwState *hw,unsigned menu)
+{
+    for (unsigned i=0;i<8;++i)
+        if ((menu&(1u<<i)) && !hw->bg_page[1][i]) return 0xffffffu;
+    unsigned edits=0;
+    for (unsigned n=0;n<(menu==CTR_BATTLE_TEXT ? 3u : 4u);++n) {
+        unsigned cnt=bw_rd16(s->regs+8+2*n), sb=(cnt>>8)&31, cb=(cnt>>2)&15;
+        unsigned dx=bw_rd16(s->regs+16+4*n),dy=bw_rd16(s->regs+18+4*n);
+        unsigned wide=(cnt>>14)&1, tall=cnt>>15;
+        const u8 *old=s->pages[sb>>3]+(sb&7)*2048;
+        const u8 *now=hw->bg_page[1][sb>>3]+(sb&7)*2048;
+        for (unsigned r=0;r<24+!!(dy&7);++r) {
+            unsigned mask=(1u<<r)|((dy&7) ? (1u<<r)>>1 : 0);
+            if ((edits&mask)==mask) continue;
+            unsigned y=((dy>>3)+r)&(tall ? 63 : 31);
+            unsigned row=((y>>5)<<wide)*2048+(y&31)*64;
+            for (unsigned j=0;j<32+!!(dx&7);++j) {
+                unsigned x=((dx>>3)+j)&(wide ? 63 : 31);
+                unsigned off=row+(x>>5)*2048+(x&31)*2;
+                unsigned v=bw_rd16(now+off),page=cb+((v>>9)&1),pos=(v&511)*32;
+                if (bw_rd16(old+off)!=v ||
+                    memcmp(s->pages[page]+pos,hw->bg_page[1][page]+pos,32)) {
+                    edits|=mask;
+                    break;
+                }
+            }
+        }
+    }
+    return edits&0xffffffu;
+}
+
 /* Known menus may compare only the map and character pages they use.
  * All other layouts retain the full mapped background comparison. */
 static int ctr_sub_same(CtrSubImage *s, const G2dHwState *hw, u32 menu, int *reuse_bg,
-                        int *reuse_pixels, unsigned *bands)
+                        int *reuse_pixels, unsigned *bands, unsigned *bg_edits)
 {
     const u8 *regs = hw->io + REG_SUB_BASE;
     const u32 dc = bw_rd32(regs);
@@ -65,6 +102,12 @@ static int ctr_sub_same(CtrSubImage *s, const G2dHwState *hw, u32 menu, int *reu
         if (CTR_SUMMIT_ACTIVE && *reuse_bg && ctr_bg_unchanged(s,hw,menu)) {
             mapped=menu;
         } else {
+            int hud=CTR_SUMMIT_ACTIVE && *reuse_bg && *reuse_pixels &&
+                    (menu==CTR_BATTLE_TEXT || menu==CTR_BATTLE_INTRO);
+            if (hud) {
+                *bg_edits=ctr_hud_edits(s,hw,menu);
+                *bands|=*bg_edits;
+            }
             ctr_ranges.valid=0;
             for (u32 i = 0; i < 8; ++i) {
                 if (menu && !(menu & (1u<<i))) continue;
@@ -73,7 +116,7 @@ static int ctr_sub_same(CtrSubImage *s, const G2dHwState *hw, u32 menu, int *reu
                 mapped |= 1u << i;
                 int changed = ctr_changes(s->pages[i], p, sizeof(s->pages[i]));
                 dirty |= changed;
-                if (changed) *reuse_bg = 0;
+                if (changed && !hud) *reuse_bg = 0;
             }
         }
     }

@@ -9,6 +9,7 @@
 #include "system/prism.h"
 #include "system/tempo.h"
 #include "system/stridepan.h"
+#include "system/soundfast/voices.h"
 #include <sys/socket.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -35,6 +36,7 @@ unsigned ctr_pose_hits, ctr_pose_points;
 unsigned ctr_skin_points, ctr_skin_reused;
 unsigned ctr_basis_points, ctr_rigid_points, ctr_rigid_reused;
 unsigned ctr_scenery_lists, ctr_scenery_polys, ctr_scenery_verts;
+static void ctr_scenery_report(unsigned frame);
 unsigned ctr_scenery_views, ctr_scenery_tests;
 unsigned ctr_pan_views, ctr_pan_inside, ctr_pan_deferred;
 unsigned ctr_drift_mono,ctr_drift_checks,ctr_drift_groups,ctr_drift_total;
@@ -44,31 +46,17 @@ unsigned ctr_cell_tests,ctr_cell_hits;
 unsigned ctr_place_tests,ctr_place_hits,ctr_quad_early,ctr_quad_late,ctr_quad_done;
 unsigned ctr_vista_models,ctr_vista_hits,ctr_vista_shapes,ctr_vista_fallback;
 unsigned ctr_native_shapes,ctr_native_bytes;
-unsigned ctr_layers_drawn[5];
+unsigned ctr_layers_drawn[9];
 unsigned ctr_extra_points, ctr_extra_hits, ctr_extra_scroll;
 unsigned ctr_late_queued, ctr_late_done, ctr_late_dropped;
 int ctr_late_skip;
+unsigned ctr_defer_queued,ctr_defer_done,ctr_defer_dropped;
+unsigned ctr_display_views[3];
 unsigned ctr_gpu_packed;
 unsigned ctr_clipped;
-static int link_fd = -1;
-static u32 *socket_mem;
+#include "report_link.inc"
 static u64 ticks[METRIC_COUNT];
 static unsigned calls[METRIC_COUNT];
-
-static void stream_line(const char *line)
-{
-    if (link_fd < 0) return;
-    size_t n = strlen(line);
-    size_t offset=0;
-    while (offset<n) {
-        ssize_t sent=send(link_fd,line+offset,n-offset,MSG_DONTWAIT|MSG_NOSIGNAL);
-        if (sent>0) { offset+=(size_t)sent; continue; }
-        if (!offset && sent<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return;
-        close(link_fd);
-        link_fd=-1;
-        break;
-    }
-}
 
 #define CTR_REPORT_WRITER 1
 #include "report_writer.inc"
@@ -136,6 +124,7 @@ static void link_open(void)
     atexit(link_close);
     link_fd = link3dsConnectToHost(false, false);
     if (link_fd >= 0) {
+        link_hello();
         bool newer = false;
         APT_CheckNew3DS(&newer);
         char line[180];
@@ -198,6 +187,18 @@ void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
         snprintf(line,sizeof line,"CTR PICA captures %u of 300\n",ctr_gpu_captures);
         ctr_report_line(line);
         ctr_gpu_captures=0;
+    }
+    if (ctr_display_views[0] || ctr_display_views[1] || ctr_display_views[2] || field_shared) {
+        snprintf(line,sizeof line,"CTR displays stereo %u wide mono %u standard %u shared field batches %u\n",
+                 ctr_display_views[2],ctr_display_views[1],ctr_display_views[0],field_shared);
+        ctr_report_line(line);
+        ctr_display_views[0]=ctr_display_views[1]=ctr_display_views[2]=field_shared=0;
+    }
+    if (ctr_defer_queued || ctr_defer_done || ctr_defer_dropped) {
+        snprintf(line,sizeof line,"CTR deferred field faces %u queued %u resolved %u discarded\n",
+                 ctr_defer_queued,ctr_defer_done,ctr_defer_dropped);
+        ctr_report_line(line);
+        ctr_defer_queued=ctr_defer_done=ctr_defer_dropped=0;
     }
     if (ctr_gpu_direct) {
         snprintf(line,sizeof line,"CTR PICA direct %u of %u shown\n",ctr_gpu_direct,shown);
@@ -269,10 +270,39 @@ void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
         ctr_report_line(line);
         ctr_native_shapes=ctr_native_bytes=0;
     }
+    if (mono_displays || rigid_flushes || rigid_merged) {
+        snprintf(line,sizeof line,"CTR geometry mono %u passes %u streamed vertices, mesh flushes %u merged %u\n",
+                 mono_displays,mono_points,rigid_flushes,rigid_merged);
+        ctr_report_line(line);
+        mono_displays=mono_points=rigid_flushes=rigid_merged=0;
+    }
+    if (field_clear_saved || battle_unused) {
+        snprintf(line,sizeof line,"CTR direct saved %u KiB clear, bypassed %u batch checks\n",
+                 field_clear_saved,battle_unused);
+        ctr_report_line(line);
+        field_clear_saved=battle_unused=0;
+    }
+    if (battle_index_total || battle_shared || battle_vertex_kept || battle_vertex_late) {
+        snprintf(line,sizeof line,"CTR battle cached indices %u of %u, shared batches %u, retained vertices %u deferred %u\n",
+                 battle_index_kept,battle_index_total,battle_shared,battle_vertex_kept,battle_vertex_late);
+        ctr_report_line(line);
+        battle_index_kept=battle_index_total=battle_shared=battle_vertex_kept=battle_vertex_late=0;
+    }
+    if (battle_translated || battle_fused) {
+        snprintf(line,sizeof line,"CTR battle translated %u cells, fused %u draws\n",
+                 battle_translated,battle_fused);
+        ctr_report_line(line);
+        battle_translated=battle_fused=0;
+    }
     snprintf(line,sizeof line,"CTR layers top %u lower %u uploads %u reuse %u quads %u\n",
              ctr_layers_drawn[0],ctr_layers_drawn[1],ctr_layers_drawn[2],
              ctr_layers_drawn[3],ctr_layers_drawn[4]);
     ctr_report_line(line);
+    if (ctr_layers_drawn[0]) {
+        snprintf(line,sizeof line,"CTR menu tiles %u flushes %u sprite-only %u fades %u\n",
+                 ctr_layers_drawn[5],ctr_layers_drawn[6],ctr_layers_drawn[7],ctr_layers_drawn[8]);
+        ctr_report_line(line);
+    }
     memset(ctr_layers_drawn,0,sizeof ctr_layers_drawn);
     if (CTR_CREST_ACTIVE) {
         snprintf(line,sizeof line,"CTR crest bands %u of %u, deferred %u resolved %u, GPU menus %u\n",
@@ -380,6 +410,15 @@ void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
         extern void ctr_sprint_stats(unsigned *,unsigned *,unsigned *,unsigned *);
         extern unsigned ctr_sprint_obj_count(void);
         unsigned staged,hits,bytes,cells,tests,quads,attempts;
+#ifdef CTR_LAND_READER
+        unsigned loaded=__atomic_exchange_n(&land.loaded,0,__ATOMIC_RELAXED);
+        if (land.hints || loaded || land.hits) {
+            snprintf(line,sizeof line,"CTR map stream requests %u loaded %u hits %u bytes %u\n",
+                     land.hints,loaded,land.hits,land.served);
+            ctr_report_line(line);
+            land.hints=land.hits=land.served=0;
+        }
+#endif
         sprint_io_stats(&staged,&hits,&bytes);
         ctr_sprint_stats(&cells,&tests,&quads,&attempts);
         snprintf(line,sizeof line,"CTR sprint staged %u hits %u bytes %u cells %u of %u quads %u of %u planes %u\n",
@@ -430,10 +469,67 @@ void ctr_stats(unsigned frame, unsigned shown, unsigned ms, unsigned depth)
         ctr_report_line(line);
 #endif
     }
+    ctr_scenery_report(frame);
     ctr_step_report();
     memset(ticks,0,sizeof ticks);
     memset(calls,0,sizeof calls);
 #ifndef CTR_BENCHMARK
     ctr_report_end();
 #endif
+}
+
+/* Voice-frames on the sound chip and on the CPU. "absound" alternates. */
+static void ctr_voice_report(void)
+{
+    static int alternate=-1;
+    if (alternate<0) alternate=!access("absound",R_OK);
+    const CtrVoiceStats *s=&ctr_voice_stats;
+    char line[192];
+    snprintf(line,sizeof line,
+        "CTR voices %s chip %u cpu %u notes %u kept %u decoded %u evicted %u refused %u moved %u\n",
+        !ctr_voice.ready ? "OFF" : ctr_voice_mode ? "CHIP" : "CPU",
+        s->chip,s->cpu,s->starts,s->kept,s->samples,s->evicted,s->full,s->moved);
+    ctr_report_line(line);
+    memset(&ctr_voice_stats,0,sizeof ctr_voice_stats);
+    if (alternate) ctr_voice_mode=!ctr_voice_mode;
+}
+
+/* One line per window names the active renderer. With an "abscenery" file
+ * next to the game, windows alternate between both, for a paired test. */
+#ifndef CTR_OBJECT_ALTERNATE
+#define CTR_OBJECT_ALTERNATE -1
+#endif
+extern unsigned ctr_title_frames, ctr_trail_skips;
+static void ctr_scenery_report(unsigned frame)
+{
+    static int alternate=CTR_OBJECT_ALTERNATE;
+    if (alternate<0) alternate=!access("abscenery",R_OK);
+    const CtrObjectStats *s=&ctr_object_stats;
+    char line[256];
+    snprintf(line,sizeof line,
+        "CTR scenery %s frame %u lists %u vertices %u drawn %u hidden %u uploaded %u restored %u wiped %u\n",
+        pica_object_mode ? "GPU" : "CPU",frame,s->lists,s->points,s->drawn,s->hidden,s->uploaded,s->restored,s->wiped);
+    ctr_report_line(line);
+    snprintf(line,sizeof line,
+        "CTR scenery CPU path vertices: shape %u view %u scene %u material %u light %u space %u\n",
+        s->reject[0],s->reject[1],s->reject[2],s->reject[3],s->reject[4],s->reject[5]);
+    ctr_report_line(line);
+    memset(&ctr_object_stats,0,sizeof ctr_object_stats);
+    snprintf(line,sizeof line,"CTR rooms %s views %u solid %u\n",ctr_rooms ? "GPU" : "CPU",ctr_room_views,ctr_solid_frames);
+    ctr_report_line(line);
+    ctr_room_views=ctr_solid_frames=0;
+    snprintf(line,sizeof line,"CTR title %s frames %u trail skips %u\n",ctr_title_fast ? "GPU" : "CPU",ctr_title_frames,ctr_trail_skips);
+    ctr_report_line(line);
+    ctr_title_frames=ctr_trail_skips=0;
+    {
+        extern unsigned ctr_async_frames, ctr_async_early;
+        extern unsigned long long ctr_async_wait;
+        snprintf(line,sizeof line,"CTR async %s frames %u done early %u waited ms %u\n",ctr_async ? "ON" : "OFF",
+                 ctr_async_frames,ctr_async_early,(unsigned)(ctr_async_wait*1000/SYSCLOCK_ARM11));
+        ctr_report_line(line);
+        ctr_async_frames=ctr_async_early=0;
+        ctr_async_wait=0;
+    }
+    if (alternate) ctr_async=ctr_title_fast=ctr_rooms=pica_object_mode=!pica_object_mode;
+    ctr_voice_report();
 }

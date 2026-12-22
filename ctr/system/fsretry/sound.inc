@@ -6,7 +6,7 @@ enum { BROOK_PIECE=0x1300, BROOK_BANK=224*1024, BROOK_SFX=64*1024, BROOK_SOUNDS=
 typedef struct {
     char path[96];
     u32 size, start, filled, length;
-    u32 count, used;
+    u32 first, count, used, next;
     struct { u32 pos; u16 len, offset; } cue[BROOK_SOUNDS];
     u8 bank[BROOK_BANK], bytes[BROOK_SFX];
 } BrookSound;
@@ -46,7 +46,7 @@ static BrookSound *brook_audio_file(const BwFsSlot *s, u32 pos, u32 len)
     if (c->size!=o->end || strcmp(c->path,o->path)) {
         strcpy(c->path,o->path);
         c->size=o->end;
-        c->start=c->filled=c->length=c->count=c->used=0;
+        c->start=c->filled=c->length=c->first=c->count=c->used=c->next=0;
     }
     return c;
 }
@@ -81,11 +81,24 @@ static int brook_audio_read(BwFsSlot *s, u32 pos, u8 *dst, u32 len, u32 remainin
         c->filled+=n;
         return 1;
     } else {
-        if (len>9216) return 0;
-        u32 i=0;
-        while (i<c->count && (c->cue[i].pos!=pos || c->cue[i].len!=len)) ++i;
-        if (i==c->count) { *keep=c; return 0; }
-        memcpy(dst,c->bytes+c->cue[i].offset,len);
+        if (len>9216) {
+            /* Some maps request a complete bank before the piecewise
+             * reads. Don't evict a resident field bank for a battle. */
+            if (!c->length || c->start==pos || ctr_field_reads.active) *keep=c;
+            return 0;
+        }
+        u32 i=c->first,j=0;
+        for (;j<c->count;++j) {
+            if (pos>=c->cue[i].pos && len<=c->cue[i].len &&
+                pos-c->cue[i].pos<=c->cue[i].len-len) break;
+            if (++i==BROOK_SOUNDS) i=0;
+        }
+        if (j==c->count) { *keep=c; return 0; }
+        u32 at=(c->cue[i].offset+(pos-c->cue[i].pos))%BROOK_SFX;
+        u32 head=BROOK_SFX-at;
+        if (head>len) head=len;
+        memcpy(dst,c->bytes+at,head);
+        if (head<len) memcpy(dst+head,c->bytes,len-head);
     }
     ++brook_sound_hits;
     brook_sound_bytes+=len;
@@ -94,9 +107,10 @@ static int brook_audio_read(BwFsSlot *s, u32 pos, u8 *dst, u32 len, u32 remainin
 
 static void brook_audio_keep(BrookSound *c, u32 pos, const u8 *src, u32 len, u32 remaining)
 {
-    if (len==BROOK_PIECE && !memcmp(src,"SWAR",4) && bw_rd16(src+12)==16) {
+    if ((len==BROOK_PIECE || len>9216) && !memcmp(src,"SWAR",4) && bw_rd16(src+12)==16) {
         u32 size=bw_rd32(src+8);
-        if (size>len && size<=BROOK_BANK && size<=remaining && size<=c->size-pos) {
+        if ((size==len || (len==BROOK_PIECE && size>len)) &&
+            size<=BROOK_BANK && size<=remaining && size<=c->size-pos) {
             c->start=pos;
             c->length=size;
             c->filled=len;
@@ -104,10 +118,23 @@ static void brook_audio_keep(BrookSound *c, u32 pos, const u8 *src, u32 len, u32
             return;
         }
     }
-    if (c->count==BROOK_SOUNDS || len>BROOK_SFX-c->used) c->count=c->used=0;
-    c->cue[c->count].pos=pos;
-    c->cue[c->count].offset=(u16)c->used;
-    c->cue[c->count++].len=(u16)len;
-    memcpy(c->bytes+c->used,src,len);
+    if (len>9216) return;
+    /* Reclaim only the oldest cues needed for this sound. A wrapped
+     * cue remains a single exact SDAT interval for later subreads. */
+    while (c->count==BROOK_SOUNDS || len>BROOK_SFX-c->used) {
+        c->used-=c->cue[c->first].len;
+        if (++c->first==BROOK_SOUNDS) c->first=0;
+        --c->count;
+    }
+    u32 i=c->first+c->count++;
+    if (i>=BROOK_SOUNDS) i-=BROOK_SOUNDS;
+    c->cue[i].pos=pos;
+    c->cue[i].offset=(u16)c->next;
+    c->cue[i].len=(u16)len;
+    u32 head=BROOK_SFX-c->next;
+    if (head>len) head=len;
+    memcpy(c->bytes+c->next,src,head);
+    if (head<len) memcpy(c->bytes,src+head,len-head);
+    c->next=(c->next+len)%BROOK_SFX;
     c->used+=len;
 }

@@ -75,6 +75,14 @@ static inline s16 ctr_narrow_pcm16(s32 sum, s32 master_shifted)
  * end events, each nibble needs just one lookup. Pack the signed delta
  * above the next row offset (89 rows of 16 possible nibbles). */
 static u32 ctr_adpcm[89 * 16];
+#if (defined(__arm__) || defined(CTR_AUDIO_STAGE)) && !defined(CTR_AUDIO_REFERENCE)
+/* An ADPCM step's sign affects the PCM, never the next step size.
+ * Index the second transition with the original row, first magnitude
+ * and second nibble. Both lookups can issue without waiting for a load.
+ * This table is independent of the sample bank and decoder reset. */
+#define CTR_ADPCM_PAIRS 1
+static u32 ctr_adpcm_second[89 * 8 * 16];
+#endif
 static int ctr_adpcm_ready;
 static void ctr_adpcm_init(void)
 {
@@ -86,6 +94,10 @@ static void ctr_adpcm_init(void)
                                          (g_adpcm_next[row][nib & 7] << 4);
         }
     }
+#ifdef CTR_ADPCM_PAIRS
+    for (unsigned i=0;i<89*8;++i)
+        memcpy(ctr_adpcm_second+i*16,ctr_adpcm+16*g_adpcm_next[i/8][i%8],16*sizeof(u32));
+#endif
     ctr_adpcm_ready = 1;
 }
 
@@ -108,9 +120,8 @@ typedef struct {
     s32 pcm;
 } CtrAdpcm;
 
-static inline __attribute__((always_inline)) void ctr_adpcm_nibble(CtrAdpcm *d, unsigned nib)
+static inline __attribute__((always_inline)) void ctr_adpcm_delta(CtrAdpcm *d, u32 code)
 {
-    const u32 code = ctr_adpcm[d->row | nib];
     d->row = code & 0x7f0;
     d->pcm += (s32)code >> 11;
 #if defined(__arm__) && defined(__ARM_FEATURE_SAT)
@@ -120,6 +131,26 @@ static inline __attribute__((always_inline)) void ctr_adpcm_nibble(CtrAdpcm *d, 
     if (__builtin_expect((u32)(d->pcm + 32767) > 65534u, 0))
         d->pcm = d->pcm < 0 ? -32767 : 32767;
 #endif
+}
+
+static inline __attribute__((always_inline)) void ctr_adpcm_nibble(CtrAdpcm *d, unsigned nib)
+{
+    ctr_adpcm_delta(d,ctr_adpcm[d->row | nib]);
+}
+
+static inline __attribute__((always_inline)) s32 ctr_adpcm_pair(CtrAdpcm *d,unsigned byte)
+{
+#ifdef CTR_ADPCM_PAIRS
+    const u32 second=ctr_adpcm_second[(d->row<<3) | ((byte&7)<<4) | (byte>>4)];
+#endif
+    ctr_adpcm_nibble(d,byte&15);
+    const s32 first=d->pcm;
+#ifdef CTR_ADPCM_PAIRS
+    ctr_adpcm_delta(d,second);
+#else
+    ctr_adpcm_nibble(d,byte>>4);
+#endif
+    return first;
 }
 
 static inline __attribute__((always_inline)) void ctr_adpcm_step(CtrAdpcm *d)
@@ -192,7 +223,7 @@ void ctr_adpcm_voice(Chan *c, CtrStereo32 *mix, CtrStereo *wide, u32 n,
 static void ctr_mix_voice(Chan *, CtrStereo *, u32, int, int);
 static const int ctr_div[4] = {0, 1, 2, 4};
 typedef struct {
-    u32 n, mask[2], native, paired;
+    u32 n, mask[2], native, paired, group;
     CtrStereo32 *narrow[2];
     CtrStereo *wide[2];
 } CtrVoices;
@@ -273,12 +304,123 @@ void ctr_render_words(Chan *c, CtrStereo32 *restrict mix, u32 n, int pan, const 
 
 #include "system/soundfast/sprint.inc"
 
+/* The 32.32 timer takes either floor(inc) or ceil(inc) ticks at
+ * each step. If a run has n ticks over n frames, every step takes
+ * exactly one tick. Mix straight from the decoder, including the held
+ * sample at the front and one final tick for the next call. */
+static inline __attribute__((always_inline))
+void ctr_unit_add(CtrStereo32 *restrict dst, s32 pcm, int gain,
+                    int left, int right, int seed)
+{
+    const int level=ctr_gain_level(gain,pcm);
+    if (seed) *dst=(CtrStereo32){level*left,level*right};
+    else {
+        CtrStereo32 prev=*dst;
+        prev.l+=level*left;
+        prev.r+=level*right;
+        *dst=prev;
+    }
+}
+
+static inline __attribute__((always_inline))
+void ctr_unit_run(Chan *c,CtrStereo32 *restrict dst,u32 n,int pan,int seed)
+{
+    const int gain=c->volume<<(16-ctr_div[c->shift]);
+    const int left=128-pan;
+    CtrAdpcm d={c->src + 4, c->dec_pos, c->dec_index << 4, c->dec_pcm};
+    const u8 *src=d.data+(d.k>>1);
+    u32 frames=n;
+    if ((d.k&1) && frames) {
+        ctr_unit_add(dst++,d.pcm,gain,left,pan,seed);
+        ctr_adpcm_nibble(&d,*src++ >> 4);
+        --frames;
+    }
+    for (; frames>=2; frames-=2,dst+=2) {
+        const unsigned packed=*src++;
+        const s32 a=d.pcm;
+        const s32 b=ctr_adpcm_pair(&d,packed);
+        ctr_unit_add(dst,a,gain,left,pan,seed);
+        ctr_unit_add(dst+1,b,gain,left,pan,seed);
+    }
+    if (frames) {
+        ctr_unit_add(dst,d.pcm,gain,left,pan,seed);
+        ctr_adpcm_nibble(&d,*src & 15);
+    }
+    c->pos+=n;
+    c->dec_pos+=n;
+    c->dec_index=d.row>>4;
+    c->out=c->dec_pcm=d.pcm;
+    c->acc=(u32)c->acc+n*(u32)c->inc;
+}
+
+/* Group instruments with identical pan settings, even as their
+ * independent timers and gains change. Apply each DS divider first.
+ * The unpanned sum is bounded by 16 * 32768 * 127, and the block's
+ * existing gain check bounds both panned results to s32. */
+static inline __attribute__((always_inline))
+s32 ctr_pan_level(int gain,s32 pcm,s32 acc)
+{
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+    s32 sum;
+    __asm__("smlawb %0,%1,%2,%3" : "=r"(sum) : "r"(gain), "r"(pcm), "r"(acc));
+    return sum;
+#else
+    return acc+ctr_gain_level(gain,pcm);
+#endif
+}
+
+/* The first grouped voice initializes the left column as temporary
+ * mono storage. The last expands it to stereo before any other voice,
+ * worker reduction or output routing can see the accumulator. */
+static __attribute__((noinline))
+void ctr_pan_render(Chan *c,CtrStereo32 *restrict dst,u32 n,const s32 *restrict samples,
+                       int first,int last)
+{
+    const int gain=c->volume<<(16-ctr_div[c->shift]);
+    const u64 inc=c->inc;
+    u64 time=c->acc;
+    if (first) {
+        #pragma GCC unroll 2
+        for (u32 f=0;f<n;++f,time+=inc)
+            dst[f].l=ctr_gain_level(gain,samples[time>>32]);
+    } else if (last) {
+        const int pan=g_hw.master_pan>=0 ? g_hw.master_pan : c->pan;
+        const int left=128-pan;
+        #pragma GCC unroll 2
+        for (u32 f=0;f<n;++f,time+=inc) {
+            const int v=ctr_pan_level(gain,samples[time>>32],dst[f].l);
+            dst[f]=(CtrStereo32){v*left,v*pan};
+        }
+    } else {
+        #pragma GCC unroll 2
+        for (u32 f=0;f<n;++f,time+=inc)
+            dst[f].l=ctr_pan_level(gain,samples[time>>32],dst[f].l);
+    }
+    c->acc=(u32)time;
+}
+
+static __attribute__((noinline))
+void ctr_pan_group(CtrStereo32 *dst,u32 n,u32 group)
+{
+    s32 samples[CTR_WORD_LIMIT+1] __attribute__((uninitialized));
+    for (u32 bits=group;bits;bits&=bits-1) {
+        Chan *c=g_hw.ch+__builtin_ctz(bits);
+        const u32 ticks=(u32)((c->acc+c->inc*n)>>32);
+        ctr_stage_words(c,samples,ticks);
+        ctr_pan_render(c,dst,n,samples,bits==group,!(bits & (bits-1)));
+    }
+}
+
 /* The first ordinary voice can initialize every stereo pair directly.
  * Preserve the same fractional timer, signed truncation before pan and
  * final decoder sample, even with zero gain or a muted side. */
 static __attribute__((noinline))
 void ctr_tempo_seed(Chan *c,CtrStereo32 *restrict dst,u32 n,int pan,u32 ticks)
 {
+    if (ticks==n) {
+        ctr_unit_run(c,dst,n,pan,1);
+        return;
+    }
     s32 samples[CTR_WORD_LIMIT+1] __attribute__((uninitialized));
     ctr_stage_words(c,samples,ticks);
     const int gain=c->volume<<(16-ctr_div[c->shift]);
@@ -296,23 +438,13 @@ void ctr_tempo_seed(Chan *c,CtrStereo32 *restrict dst,u32 n,int pan,u32 ticks)
 static __attribute__((noinline))
 void ctr_resample_words(Chan *c, CtrStereo32 *restrict mix, u32 n, int pan, u32 ticks, unsigned native)
 {
+    if ((native & 4u) && ticks==n && c->volume) {
+        ctr_unit_run(c,mix,n,pan,0);
+        return;
+    }
     s32 samples[CTR_WORD_LIMIT + 1] __attribute__((uninitialized));
     ctr_stage_words(c, samples, ticks);
     if (native & 4u) {
-        /* A fixed timer advances by floor(inc) or ceil(inc) per frame.
-         * Exactly n ticks in n frames therefore means contiguous PCM,
-         * including slightly detuned instruments with no skipped tick. */
-        if (ticks == n && c->volume) {
-            const int gain=c->volume << (16-ctr_div[c->shift]);
-            const int left=128-pan;
-            for (u32 f=0; f<n; ++f) {
-                const s32 level=ctr_gain_level(gain,samples[f]);
-                mix[f].l+=level*left;
-                mix[f].r+=level*pan;
-            }
-            c->acc=(u32)c->acc + n*(u32)c->inc;
-            return;
-        }
         ctr_sprint_words(c, mix, n, pan, samples);
         return;
     }
@@ -392,13 +524,20 @@ static void ctr_voice_lane(void *ctx, unsigned lane)
         int seeded=0;
 #if (defined(__arm__) || defined(CTR_AUDIO_STAGE)) && !defined(CTR_AUDIO_REFERENCE)
         if ((job->native&8u) && mask && ctr_stage_enabled) {
-            Chan *c=g_hw.ch+__builtin_ctz(mask);
-            const u32 ticks=(u32)((c->acc+c->inc*job->n)>>32);
-            if (ticks<=CTR_WORD_LIMIT) {
-                int pan=g_hw.master_pan>=0 ? g_hw.master_pan : c->pan;
-                ctr_tempo_seed(c,narrow,job->n,pan,ticks);
-                mask&=mask-1;
+            const u32 group=job->group & mask;
+            if (group & (group-1)) {
+                ctr_pan_group(narrow,job->n,group);
+                mask&=~group;
                 seeded=1;
+            } else {
+                Chan *c=g_hw.ch+__builtin_ctz(mask);
+                const u32 ticks=(u32)((c->acc+c->inc*job->n)>>32);
+                if (ticks<=CTR_WORD_LIMIT) {
+                    int pan=g_hw.master_pan>=0 ? g_hw.master_pan : c->pan;
+                    ctr_tempo_seed(c,narrow,job->n,pan,ticks);
+                    mask&=mask-1;
+                    seeded=1;
+                }
             }
             /* The synchronous driver lane alone owns the counters. */
             if (!lane) {
@@ -613,7 +752,8 @@ static int ctr_mix_lanes(CtrVoices *job,u32 mask)
 static inline __attribute__((always_inline))
 void ctr_mix_irregular(Chan *, CtrStereo32 *, CtrStereo *, u32, int, int);
 
-static int ctr_adpcm_block(s16 *out, u32 n)
+/* chip: voices the 3DS sound chip plays, absent from this mix. */
+static int ctr_adpcm_block(s16 *out, u32 n, u32 chip)
 {
     static CtrStereo32 mix[CTR_AUDIO_BLOCK], helper[CTR_AUDIO_BLOCK];
     if (!out || !g_adpcm_ready || g_hw.out_left || g_hw.out_right ||
@@ -622,21 +762,36 @@ static int ctr_adpcm_block(s16 *out, u32 n)
     /* Check every voice before advancing any. An end, loop marker or
      * minimum ADPCM header needs the general decoder for that voice only.
      * Keep the remaining voices eligible for the narrow parallel lanes. */
-    u32 left = 0, right = 0, mask = 0, edges = 0, eligible = 0, paired = 0;
+    u32 left = 0, right = 0, mask = 0, edges = 0, eligible = 0, paired = 0, group = 0;
+#if (defined(__arm__) || defined(CTR_AUDIO_STAGE)) && !defined(CTR_AUDIO_REFERENCE)
+    /* One 16-channel mask per pan. The upper half counts its voices,
+     * so one pass finds the largest group. Only one group per lane can
+     * seed the accumulator without another buffer or mixing pass. */
+    u32 pans[128]={0};
+#endif
     for (int i = 0; i < BW_SNDHW_CHANNELS; ++i) {
         const Chan *c = &g_hw.ch[i];
+        if (chip >> i & 1) continue;
         if (!c->busy) {
             if (c->ended && c->hold && c->out) return 0;
             continue;
         }
+        const int pan = g_hw.master_pan >= 0 ? g_hw.master_pan : c->pan;
         if (ctr_adpcm_run(c,n)) {
             mask |= 1u << i;
 #if (defined(__arm__) || defined(CTR_AUDIO_STAGE)) && !defined(CTR_AUDIO_REFERENCE)
             eligible += n;
-            if (((c->acc + c->inc*n) >> 32) <= CTR_WORD_LIMIT) paired += n;
+            const u32 ticks=(u32)((c->acc+c->inc*n)>>32);
+            if (ticks<=CTR_WORD_LIMIT) {
+                paired+=n;
+                /* Preserve the direct decoder for one-tick instruments. */
+                if (ticks!=n && c->volume) {
+                    const u32 candidate=(pans[pan]+=0x10000u+(1u<<i));
+                    if (candidate>group) group=candidate;
+                }
+            }
 #endif
         } else edges |= 1u << i;
-        const int pan = g_hw.master_pan >= 0 ? g_hw.master_pan : c->pan;
         const u32 gain = (c->volume * 16) >> ctr_div[c->shift];
         left += gain * (128 - pan);
         right += gain * pan;
@@ -645,7 +800,7 @@ static int ctr_adpcm_block(s16 *out, u32 n)
      * existing 64-bit path if even a single sample could overflow. */
     if (!mask || left >= (1u << 20) || right >= (1u << 20)) return 0;
     if (!ctr_adpcm_ready) ctr_adpcm_init();
-    CtrVoices job={.n=n, .native=ctr_audio_native(), .narrow={mix,helper}};
+    CtrVoices job={.n=n, .native=ctr_audio_native(), .narrow={mix,helper}, .group=group&0xffffu};
 #if (defined(__arm__) || defined(CTR_AUDIO_STAGE)) && !defined(CTR_AUDIO_REFERENCE)
     ctr_eligible_frames += eligible;
     if (job.native && CTR_STRIDE_ACTIVE) {
@@ -721,18 +876,15 @@ static void ctr_mix_voice(Chan *c, CtrStereo *mix, u32 n, int left, int right)
         ctr_mix_irregular(c,NULL,mix,n,left,right);
 }
 
-void bw_sndhw_mix(s16 *out, u32 frames)
+#include "system/soundfast/voices.inc"
+
+static void ctr_mix_cpu(s16 *out, u32 frames, u32 chip)
 {
     /* The same driver lock that protects g_hw protects the work buffer. */
     static CtrStereo mix[CTR_AUDIO_BLOCK], helper[CTR_AUDIO_BLOCK];
-    if (g_hw.cap[0].busy || g_hw.cap[1].busy || g_hw.surround ||
-        ctr_audio_overlap(out, frames)) {
-        ctr_mix_reference(out, frames);
-        return;
-    }
     while (frames) {
         const u32 n = frames < CTR_AUDIO_BLOCK ? frames : CTR_AUDIO_BLOCK;
-        if (ctr_adpcm_block(out, n)) {
+        if (ctr_adpcm_block(out, n, chip)) {
             out += 2*n;
             frames -= n;
             continue;
@@ -741,7 +893,7 @@ void bw_sndhw_mix(s16 *out, u32 frames)
         u32 mask=0;
         for (int i = 0; i < BW_SNDHW_CHANNELS; ++i) {
             Chan *c = &g_hw.ch[i];
-            if (c->busy || (c->ended && c->hold && c->out)) mask|=1u<<i;
+            if (!(chip >> i & 1) && (c->busy || (c->ended && c->hold && c->out))) mask|=1u<<i;
         }
         CtrVoices job={.n=n, .wide={mix,helper}};
         int pair=ctr_mix_lanes(&job,mask);
@@ -755,4 +907,29 @@ void bw_sndhw_mix(s16 *out, u32 frames)
         }
         frames -= n;
     }
+}
+
+void bw_sndhw_mix(s16 *out, u32 frames)
+{
+    const int plain = g_hw.cap[0].busy || g_hw.cap[1].busy || g_hw.surround ||
+                      ctr_audio_overlap(out, frames);
+    const u32 chip = ctr_voice_block(plain ? NULL : out);
+    u32 cpu = 0;
+    if (ctr_voice.ready) {
+        for (int i = 0; i < BW_SNDHW_CHANNELS; ++i)
+            cpu += g_hw.ch[i].busy && !(chip >> i & 1);
+        ctr_voice_stats.cpu += cpu * frames;
+        if (out) ctr_voice.time += frames;
+    }
+    if (plain) {
+        ctr_mix_reference(out, frames);
+        return;
+    }
+    if (!chip) {
+        ctr_mix_cpu(out, frames, 0);
+        return;
+    }
+    if (cpu) ctr_mix_cpu(out, frames, chip);
+    else memset(out, 0, frames * 2 * sizeof(*out));
+    ctr_voice_advance(chip, frames);
 }

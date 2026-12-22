@@ -2,7 +2,6 @@
  * containing every addressable map and character. The menu uses pages
  * 0-1. Battle text uses 0-1 and 4-7. Battle BG3 replaces BG0/1 with an
  * affine map in 1 and 8bpp characters in 2-5, alongside BG2 in 1,6,7. */
-enum { CTR_BATTLE_INTRO=0x3f, CTR_BATTLE_TEXT=0xf3, CTR_BATTLE_AFFINE=0xfe };
 static unsigned ctr_menu_layout(const u8 *regs)
 {
     const u32 dc=bw_rd32(regs);
@@ -57,7 +56,7 @@ static int ctr_field_alpha(const CtrSubImage *s,unsigned layout)
     return layout==CTR_FIELD_MENU && bw_rd16(s->regs+REG_BLDCNT)==0x0844;
 }
 
-static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout)
+static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout,unsigned bands)
 {
     /* Back to front, with the lower-numbered layer winning ties. Only
      * the two 512x512 battle maps cross both screen-block boundaries. */
@@ -68,13 +67,15 @@ static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout)
     unsigned layers=order==battle || order==save ? 3 : 4;
     const int alpha=ctr_field_alpha(s,layout);
     if (layout==CTR_BATTLE_AFFINE) ctr_battle_affine(s,bg);
-    else for (unsigned i=0;i<SCREEN_PX;++i) bg[i]=alpha ? 4<<12 : 4<<8;
+    else for (unsigned b=0;b<24;++b) if (bands&(1u<<b))
+        for (unsigned i=b*2048;i<(b+1)*2048;++i) bg[i]=alpha ? 4<<12 : 4<<8;
     for (unsigned k=layout==CTR_BATTLE_AFFINE ? 2 : 0;k<layers;++k) {
         unsigned n=order[k], cnt=bw_rd16(s->regs+8+2*n);
         unsigned dx=bw_rd16(s->regs+16+4*n), dy=bw_rd16(s->regs+18+4*n);
         unsigned sb=(cnt>>8)&31, cb=(cnt>>2)&15, wide=(cnt>>14)&1;
         const u8 *map=s->pages[sb>>3]+(sb&7)*2048;
         for (unsigned y=0;y<192;++y) {
+            if (!(bands&(1u<<(y>>3)))) continue;
             unsigned v=(y+dy)&(cnt&0x8000 ? 511 : 255);
             const u8 *row=map+2048*((v>>8)<<wide)+64*((v>>3)&31);
             for (unsigned x=0;x<256;) {
@@ -104,8 +105,9 @@ static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout)
         }
     }
     if (ctr_highlight_panel(layout) && CTR_CADENCE_ACTIVE) {
-        memset(ctr_highlight_bands,0,sizeof ctr_highlight_bands);
-        for (unsigned i=0;i<SCREEN_PX;++i) {
+        for (unsigned p=0;p<256;++p) ctr_highlight_bands[p]&=~bands;
+        for (unsigned b=0;b<24;++b) if (bands&(1u<<b))
+        for (unsigned i=b*2048;i<(b+1)*2048;++i) {
             ctr_highlight_bands[bg[i]&255]|=1u<<(i>>11);
             if (alpha && (bg[i]&0xf00)) ctr_highlight_bands[bg[i]>>8]|=1u<<(i>>11);
         }
@@ -117,14 +119,14 @@ static void ctr_menu_background(const CtrSubImage *s,u16 *bg,unsigned layout)
 #include "system/lcdfast/title.inc"
 
 static int ctr_menu_render(CtrSubImage *s,const G2dHwState *hw,unsigned layout,int reuse,
-                           unsigned bands,int *direct)
+                           unsigned bands,unsigned bg_edits,int *direct)
 {
     static u16 bg[SCREEN_PX];
     /* A title layout never sets the panel reuse flag. The first menu
      * after the title must repaint this shared scratch image. */
     if (!layout) return (CTR_TEMPO_ACTIVE && tempo_lower(s,hw,bg)) ||
                         (CTR_PRISM_ACTIVE && prism_title(s,bg));
-    if (!reuse) ctr_menu_background(s,bg,layout);
+    if (!reuse || bg_edits) ctr_menu_background(s,bg,layout,reuse ? bg_edits : ~0u);
     /* Avatar overrides can replace 8bpp colours with per-pixel RGB.
      * Leave these to player_tile even when the base map is cached. */
     if (layout==CTR_BATTLE_AFFINE && avatar_palette_is_player && avatar_recolor_tile8) {

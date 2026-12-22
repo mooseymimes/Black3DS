@@ -10,7 +10,7 @@
 extern void C3Di_RenderQueueWaitDone(void) __attribute__((weak));
 
 static struct {
-    C3D_FrameBuf fb, lower_fb;
+    C3D_FrameBuf fb, lower_fb, second, second_lower;
     C3D_BufInfo buffers;
     PicaVertex *quads;
     C3D_Tex tiled, view;
@@ -21,19 +21,120 @@ static struct {
     unsigned views;
 } lcd;
 
-static void lcd_transfer_height(u32 *dst,unsigned height)
+/* Swapping both LCDs belongs at the end of the GX queue, not after a wait
+ * for it. Citro3D already receives that event on the GSP thread and swaps
+ * its own linked targets there. Chain onto it, so the game's next update can
+ * start while the scene is still being drawn. Whoever first sees the queue
+ * done takes `armed`. Everything the GPU reads must stay untouched until
+ * gx_lcd_finish: the next pica_begin, compositor pass or LCD draw calls it. */
+extern gxCmdQueue_s __C3D_Context __attribute__((weak)); /* its first member */
+int ctr_async=1;
+static struct {
+    void (*next)(gxCmdQueue_s *);
+    int armed, open, stereo, state;
+    u64 tick;
+} flip;
+unsigned ctr_async_frames, ctr_async_early;
+u64 ctr_async_wait;
+
+static void flip_now(void)
+{
+    if (!__atomic_exchange_n(&flip.armed,0,__ATOMIC_ACQ_REL)) return;
+    gfxScreenSwapBuffers(GFX_TOP,flip.stereo);
+    gfxScreenSwapBuffers(GFX_BOTTOM,false);
+    flip.tick=svcGetSystemTick();
+}
+
+static void flip_done(gxCmdQueue_s *queue)
+{
+#ifndef CTR_GUARD /* the test build swaps as late as a slow GPU could */
+    flip_now();
+#endif
+    if (flip.next) flip.next(queue);
+}
+
+static void lcd_transfer_from(void *src,u32 *dst,unsigned height)
 {
     const u32 dim = GX_BUFFER_DIM(240,height);
-    C3D_SyncDisplayTransfer(lcd.fb.colorBuf, dim, dst, dim,
+    C3D_SyncDisplayTransfer(src, dim, dst, dim,
         GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
         GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8));
 }
 
+static void lcd_transfer_height(u32 *dst,unsigned height)
+{
+    lcd_transfer_from(lcd.fb.colorBuf,dst,height);
+}
+
 static void lcd_transfer(u32 *dst) { lcd_transfer_height(dst,400); }
+
+#ifdef CTR_GUARD
+#include "../../system/soundfast/voices.h"
+#include "guard.inc"
+#endif
+
+/* Hand the queued pair to the display when it is complete. */
+int gx_lcd_present(int stereo)
+{
+    if (!ctr_async || !lcd.pending || !lcd.queued_transfer || flip.state<0) return 0;
+    if (!flip.state) {
+        flip.state=-1;
+        if (!&__C3D_Context || !__C3D_Context.callback || access("oldwait",R_OK)==0) return 0;
+        flip.next=__C3D_Context.callback;
+        __C3D_Context.callback=flip_done;
+        flip.state=1;
+    }
+    flip.stereo=stereo;
+    flip.open=1;
+    ++ctr_async_frames;
+#ifdef CTR_GUARD
+    guard_begin();
+#endif
+    __atomic_store_n(&flip.armed,1,__ATOMIC_RELEASE);
+    /* It may have drained before there was anything to hand over. */
+#ifndef CTR_GUARD
+    if (gxCmdQueueWait(&__C3D_Context,0)) flip_now();
+#endif
+    return 1;
+}
+
+/* Finish only a pair that was handed over. A transfer queued early for the
+ * coming frame stays queued. Call before choosing a back buffer: until the
+ * swap has happened, the library still names the buffer being drawn. */
+void gx_lcd_settle(void)
+{
+    if (flip.open) gx_lcd_finish();
+}
+
+/* When the last pair reached the display queue, once. */
+u64 gx_lcd_flipped(void)
+{
+    const u64 t=flip.tick;
+    flip.tick=0;
+    return t;
+}
 
 void gx_lcd_finish(void)
 {
     if (!lcd.pending) return;
+    if (flip.open) {
+        flip.open=0;
+#ifdef CTR_GUARD
+        guard_end();
+#endif
+        if (__atomic_load_n(&flip.armed,__ATOMIC_ACQUIRE)) {
+            const u64 start=svcGetSystemTick();
+            C3Di_RenderQueueWaitDone();
+            flip_now();
+            ctr_async_wait+=svcGetSystemTick()-start;
+        } else {
+            C3Di_RenderQueueWaitDone();
+            ++ctr_async_early;
+        }
+        lcd.lower_pending=lcd.queued_transfer=false;
+        lcd.pending=NULL;
+        return;
+    }
     if (lcd.queued_transfer) C3Di_RenderQueueWaitDone();
     else lcd_transfer_height(lcd.pending,lcd.lower_pending ? 320 : 400);
     lcd.lower_pending=false;
@@ -52,6 +153,7 @@ static void lcd_close(void)
 
 static bool lcd_open(void)
 {
+    gx_lcd_settle();
     if (lcd.failed || lcd.pending || gpu_status < 0) return false;
     if (lcd.quads) return true;
     if (!gpu_status && !pica_init()) return false;
@@ -77,6 +179,20 @@ static bool lcd_open(void)
     C3D_FrameBufDepth(&lcd.fb,NULL,GPU_RB_DEPTH24);
     lcd.lower_fb=lcd.fb;
     C3D_FrameBufAttrib(&lcd.lower_fb,240,320,false);
+    /* The fallback stereo pass returns a separate, completed linear
+     * readback. Its scratch colour attachment is idle for LCD rendering,
+     * just like the depth attachment used above. Keep both outputs alive
+     * until a single queue split, with no extra VRAM allocation. */
+    if (target[2] && C3Di_RenderQueueWaitDone && access("separatelcd",R_OK)) {
+        C3D_FrameBuf *f=&target[2]->frameBuf;
+        if (f->colorFmt==GPU_RB_RGBA8 && f->colorBuf && f->colorBuf!=color &&
+            f->width*f->height>=240*400) {
+            lcd.second=lcd.fb;
+            lcd.second_lower=lcd.lower_fb;
+            C3D_FrameBufColor(&lcd.second,f->colorBuf,GPU_RB_RGBA8);
+            C3D_FrameBufColor(&lcd.second_lower,f->colorBuf,GPU_RB_RGBA8);
+        }
+    }
     lcd.quads = linearAlloc(30*sizeof(PicaVertex));
     if (!lcd.quads) return false;
     BufInfo_Init(&lcd.buffers);
@@ -204,13 +320,14 @@ static int lcd_draw(C3D_Tex *tex, unsigned rows, unsigned count, int wide, void 
     C3D_TexSetWrap(&lcd.view,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
     C3D_TexBind(0,&lcd.view);
     const bool pair=rows==384;
+    const bool paired=right && wide && !pair && CTR_PRISM_ACTIVE && lcd.second.colorBuf;
     if (right) {
-        /* Both eye quads live in the same stable buffer. Queue the first
-         * transfer before reusing the 240x400 target for the second eye.
-         * Only the final transfer needs a CPU-side wait. */
         C3D_DrawArrays(GPU_TRIANGLES,0,6);
-        C3D_FrameSplit(GX_CMDLIST_FLUSH);
-        lcd_transfer(dst);
+        if (paired) C3D_SetFrameBuf(&lcd.second);
+        else {
+            C3D_FrameSplit(GX_CMDLIST_FLUSH);
+            lcd_transfer(dst);
+        }
         if (pair) {
             /* The upper transfer has consumed the shared render target.
              * Rotate and scale the touch screen into exactly 240x320. */
@@ -227,7 +344,10 @@ static int lcd_draw(C3D_Tex *tex, unsigned rows, unsigned count, int wide, void 
     lcd.queued_transfer = CTR_PRISM_ACTIVE && C3Di_RenderQueueWaitDone;
     if (lcd.queued_transfer) {
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
-        lcd_transfer_height(lcd.pending,pair ? 320 : 400);
+        if (paired) {
+            lcd_transfer(dst);
+            lcd_transfer_from(lcd.second.colorBuf,lcd.pending,400);
+        } else lcd_transfer_height(lcd.pending,pair ? 320 : 400);
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
 
@@ -243,6 +363,7 @@ static int lcd_draw(C3D_Tex *tex, unsigned rows, unsigned count, int wide, void 
 
 #ifdef __arm__
 #include "menu.inc"
+#include "title.inc"
 #endif
 
 int gx_lcd_submit_texture(C3D_Tex *tex, int x, int y, int w, int h, int wide, void *dst)

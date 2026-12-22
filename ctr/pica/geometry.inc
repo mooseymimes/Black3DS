@@ -18,6 +18,8 @@
 #define CTR_SKIN
 #define CTR_JOINT
 #define CTR_RIGID
+#include "pica/deferred.inc"
+#include "pica/strip.inc"
 #ifndef CTR_SCENERY_REFERENCE
 #define CTR_SCENERY
 #include "system/fifo/scenery.h"
@@ -59,7 +61,14 @@ int ctr_scene_direct(unsigned backdrop, const PicaTileLayer *hud, const PicaTile
                      unsigned alpha, int shade, const PicaBattle *battle,unsigned master)
 {
 #ifdef CTR_LATE
-    if (pica_pending>1 && ctr_late.n) ctr_late_finish();
+    /* A solid master fade never fetches geometry. Keep its raw snapshot
+     * available if the game later requests a capture before another swap. */
+    if (pica_pending>1 && (master&31)!=16) {
+#ifdef CTR_RIGID
+        ctr_defer_finish();
+#endif
+        if (ctr_late.n) ctr_late_finish();
+    }
 #endif
     return pica_pending>1 ? pica_direct(pica_count,pica_pending-1,backdrop,hud,rear,alpha,shade,battle,master) : 0;
 }
@@ -79,7 +88,13 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
     ctr_late_clear();
 #endif
     const G3dGeom *g = &g_hw.geom;
-    if (!g->n_polys || g->n_polys>PICA_POLYS ||
+#ifdef CTR_OBJECT
+    ctr_object.allow=0;
+    const int empty=!g->n_polys && !ctr_object.n;
+#else
+    const int empty=!g->n_polys;
+#endif
+    if (empty || g->n_polys>PICA_POLYS ||
         (d3 & 0x4000) || cd != 32767 ||
         (t->width!=256 && t->width!=320) || t->height!=192 ||
         /* A capture consumes the 256-wide readback, even on a skipped
@@ -102,8 +117,24 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
         pica_projection(plane,strength,lo,hi,pivot);
         /* Billboards use the floating point program's per-cell X offset.
          * Never flatten them to the compact stream's on/off stereo bit. */
-        if (ctr_battler_begin(g,plane,strength,lo,hi,pivot) && packed) return -1;
+        int shifted=ctr_battler_begin(g,plane,strength,lo,hi,pivot);
+        if (shifted && packed) return -1;
+#ifdef CTR_MONO_STREAM
+        if (!shifted && views==1 && t->width==320 && !packed) pica_mono_begin();
+#endif
     }
+#ifdef CTR_OBJECT
+    /* Effects that edit vertices, and any list the GPU cannot take, turn
+     * the frame's reserved scenery back into ordinary geometry here. */
+    const int scenic=views && !packed && t->width==320 && !sun.level && !sun.haze_scale &&
+        !fx.active && !effects && !ctr_bump_mode && !ctr_water && pica_skin_available();
+    pica_object_begin();
+    if (ctr_object.n && (!scenic || !ctr_object_stage(&g_hw.geom))) {
+        pica_object_cancel();
+        ctr_object_insert(&g_hw.geom);
+        if (g->n_polys>PICA_POLYS) return 0;
+    }
+#endif
     /* One-based slots, valid only within the current material batch.
      * An input vertex shared with a different texture, alpha or toon
      * setting must be converted again. Unusually large input streams
@@ -112,8 +143,14 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
     const unsigned limit=g->n_verts<PICA_CORNERS ? g->n_verts : PICA_CORNERS;
     memset(remap,0,limit*sizeof(*remap));
     u16 *elements=pica_begin_indices();
+#if defined(CTR_QUAD_STREAM) && defined(CTR_RIGID)
+    const int combat=views && !packed && ctr_battler_ready && CTR_TEMPO_ACTIVE;
+    if (combat) elements=pica_battle_indices(elements,g->n_polys);
+    ctr_battle_vertices_begin(combat,buffer);
+#endif
 #ifdef CTR_QUAD_STREAM
     if (CTR_SPRINT_ACTIVE) ctr_quad_stage(buffer,elements);
+    else ctr_sprint_quads.buffer=NULL;
 #endif
     unsigned end=0, used=0, first_poly=0, floor_end=0;
 #ifdef CTR_SKIN
@@ -121,12 +158,28 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
     const int joints=ctr_joint_begin() && views && !packed && t->width==320;
     if (!ctr_skin_stage(buffer,elements,&used,&end,&first_poly)) return 0;
 #endif
+#if defined(CTR_QUAD_STREAM) && defined(CTR_RIGID)
+    const int move_bodies=views && !packed && CTR_TEMPO_ACTIVE && pica_rigid_available();
+    /* A rejected joint run can have emitted speculative indices before
+     * the first split face. Restore them even on a retained cell hit. */
+    ctr_sprint_quads.refresh_indices=joints;
+    ctr_defer_begin(t,g,buffer,ctr_late_skip && views==2 && !combat && !packed &&
+                    !first_poly && CTR_SPRINT_ACTIVE && bw_overlay_is_loaded(21));
+    unsigned moved=0,body_draws=0;
+#endif
     menu_cutout=!views && !packed && !first_poly && t->width==256 &&
                 (!(clear&255) || (clear&255)==255);
     for (u32 i=first_poly; i<g->n_polys;) {
         const G3dPoly p=g->polys[i];
         u32 a=p.attr?p.attr:0x001f00c0, alpha=G3D_ATTR_ALPHA(a);
         if (p.count<3 || p.count>4 || !alpha || !(a&0xc0) || G3D_ATTR_MODE(a)==3) { i++; continue; }
+#ifdef CTR_RIGID
+        if ((p.teximage&0xfff00000u)==0x2cf00000u && views && !packed &&
+            alpha==31 && (d3&1) && bw_overlay_is_loaded(48) && ctr_strip_empty(g,&p)) {
+            ++i;
+            continue;
+        }
+#endif
         const G3dTexture *tex=lookup(NULL,i);
         /* A3I5/A5I3 and fractional polygon opacity need the original
          * per-pixel six-bit GX blend. Only draw binary cutouts directly. */
@@ -181,6 +234,15 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
 #endif
 #ifdef CTR_QUAD_STREAM
         unsigned billboard=0;
+#ifdef CTR_RIGID
+        /* Glow extraction inspects the actual output positions. Never
+         * substitute an anchor there, or for a draw using CPU lighting. */
+        ctr_battle_vertices.allow=(combat || (move_bodies && plain && used<BATTLE_POINTS)) &&
+                                  (!tex || rgba==tex->rgba);
+        ctr_motion.allow=move_bodies && body_draws<PICA_CELL_DRAWS &&
+                         ctr_battle_vertices.allow && (plain || actor);
+        ctr_motion.active=0;
+#endif
         if (shift && CTR_SPRINT_ACTIVE && !lit && !haze && !surface && !table &&
             !packed && limit==g->n_verts) {
             /* A shifted battle cell can be deferred too. The shift is
@@ -217,8 +279,14 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
                 /* CPU glow extraction reads these positions during staging. */
                 ctr_late.active=ctr_late_skip && views && !packed && (!tex || rgba==tex->rgba);
 #endif
-                i=ctr_plain_mesh(g,i,t->width==320,crop,views==2,du,dv,alpha,
-                                 buffer,packed,&range,elements,remap,&used,&end);
+                unsigned deferred=0;
+#if defined(CTR_RIGID) && defined(CTR_QUAD_STREAM)
+                if (ctr_defer.work && ctr_late.active && !crop && !band && projection==1)
+                    deferred=ctr_defer_run(g,i,du,dv,alpha,elements,&used,&end);
+#endif
+                i=deferred ? deferred :
+                    ctr_plain_mesh(g,i,t->width==320,crop,views==2,du,dv,alpha,
+                                   buffer,packed,&range,elements,remap,&used,&end);
             }
         } else do {
             const G3dPoly *poly=&g->polys[i];
@@ -264,18 +332,11 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
                     if (band==2) packed[used-1].t-=64*16;
                     continue;
                 }
-                PicaVertex *o=&buffer[used++];
-                o->x=v->x*(1.f/4096);
-                o->y=v->y*(1.f/4096);
-                o->w=v->w*(1.f/4096);
-                o->right_x=shift ? shift*o->w : stereo;
-                o->z=((float)v->z-(float)v->w)*(1.f/8192);
-                o->u=v->s*du;
-                o->v=1.f-(v->t-(band==2 ? 64*16 : 0))*dv;
-                o->r=rgb?rgb[0]:v->r;
-                o->g=rgb?rgb[1]:v->g;
-                o->b=rgb?rgb[2]:v->b;
-                o->a=opacity;
+                const float w=v->w*(1.f/4096);
+                pica_store(buffer,used++,(PicaVertex){
+                    v->x*(1.f/4096),v->y*(1.f/4096),((float)v->z-(float)v->w)*(1.f/8192),w,
+                    v->s*du,1.f-(v->t-(band==2 ? 64*16 : 0))*dv,shift ? shift*w : stereo,
+                    rgb?rgb[0]:v->r,rgb?rgb[1]:v->g,rgb?rgb[2]:v->b,opacity});
             }
             if (lit && light) ctr_sun_tint(buffer,packed,first,used,light,&sun);
             i++;
@@ -293,15 +354,30 @@ static inline int pica_stage(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3
 #ifdef CTR_RIGID
         if (rigid && !pica_rigid_batch(move[0],move[1],move[2],move[3],move[4],move[5])) return 0;
         if (joint && !ctr_joint_bind(joint)) return 0;
+#ifdef CTR_QUAD_STREAM
+        if (ctr_motion.active) {
+            if (!ctr_motion_bind(du,dv)) return 0;
+            ++body_draws;
+            moved+=(used-fx_first)/4;
+        }
+#endif
 #endif
     }
     if ((range.clip>>24) || (range.tex>>16)) return -1;
+#if defined(CTR_QUAD_STREAM) && defined(CTR_RIGID)
+    ctr_defer_seal(g);
+    if (combat) pica_battle_end(moved,ctr_battle_vertices.kept,ctr_battle_vertices.deferred,
+                                 ctr_battle_vertices.prefix);
+#endif
     if (ctr_collect) {
         ctr_gpu_points+=used; ctr_gpu_indices+=end;
         if (packed) ctr_gpu_packed+=used;
     }
     pica_count=used;
     pica_pending=views+1;
+#ifdef CTR_OBJECT
+    ctr_object.allow=scenic && pica_object_ready();
+#endif
     return 1;
 }
 
@@ -317,6 +393,9 @@ static int pica_scene(G3dTarget *t, unsigned cc, unsigned cd, unsigned d3, int v
 #ifdef CTR_ATLAS
     if (!ready) ctr_pan_materialize(&g_hw.geom,NULL);
 #endif
+#ifdef CTR_OBJECT
+    if (!ready) ctr_object_insert(&g_hw.geom);
+#endif
     return ready;
 #endif
 }
@@ -326,6 +405,9 @@ static void pica_resolve(G3dTarget *t)
     const unsigned long long started=CTR_START();
     const int views=pica_pending-1;
     pica_pending=0;
+#ifdef CTR_RIGID
+    ctr_defer_finish();
+#endif
 #ifdef CTR_LATE
     if (ctr_late.n) ctr_late_finish();
 #endif

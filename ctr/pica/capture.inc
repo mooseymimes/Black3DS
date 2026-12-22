@@ -256,13 +256,48 @@ static int ctr_field_screen(u8 *top,u8 *bottom)
     return 1;
 }
 
+/* Fades between maps hold a solid upper screen while the next map loads,
+ * often with no scene submitted yet. No layer can show through it. The
+ * touch screen keeps its own cached renderer. */
+unsigned ctr_solid_frames;
+static int ctr_solid_screen(u8 *top,u8 *bottom)
+{
+    extern int ctr_rooms;
+    if (!ctr_rooms || !top || !bottom || g_gpu_export || g_bg_only || g_shift_x || g_shift_y ||
+        g_obj_dx || g_obj_dy || g_hide_main_bgs || g_zero_out) return 0;
+    G2dHwState hw;
+    g2d_hw_state_from_dsmem(&hw);
+    if (!hw.io || !hw.pal || !hw.oam || !(bw_rd16(hw.io+REG_POWCNT1)&0x8000u) ||
+        (bw_rd32(hw.io)&0x30080u)!=0x10000u) return 0;
+    const unsigned master=ctr_lcd_brightness(bw_rd16(hw.io+REG_MASTER_BRIGHT));
+    if ((master&31)!=16) return 0;
+    g2d_tables_init();
+    EngineJobs sub={0};
+    sub.hw=&hw; sub.sub_scale=1; sub.sub_out=bottom;
+    ctr_sub_lcd(&sub);
+    if (sub.sub_rc) return 0;
+    const u32 color=(master>>14)==1 ? 0xffffffffu : 0xff000000u;
+    for (u32 *p=(u32 *)top,*end=p+SCREEN_PX;p<end;++p) *p=color;
+    ++ctr_solid_frames;
+    return 1;
+}
+
 /* The upper display can sample the previous GPU texture directly.
  * Keep the old DS bank intact until we know that submission succeeded. */
 static u8 *ctr_history_lcd;
+extern void pica_feedback_sync(void), pica_feedback_title(int,int);
+extern int pica_feedback_shown(void), pica_feedback_ready(void);
+int ctr_title_fast=1;
+unsigned ctr_trail_skips;
+static unsigned ctr_trail_missed;
+static int ctr_logo_ready, ctr_pending_same;
+static u8 *ctr_logo_lcd[2];
+#include "system/lcdfast/logo.inc"
 static int ctr_capture_screens(const G2dHwState *hw, u8 *top, u8 *bottom)
 {
     const int upper = (bw_rd16(hw->io + REG_POWCNT1) & 0x8000u) != 0;
     g2d_tables_init();
+    pica_feedback_sync();
     EngineJobs sub = {0};
     sub.hw = hw;
     sub.sub_scale = 1;
@@ -289,6 +324,25 @@ void ctr_pica_commit(void)
     if (!ctr_pending_bank) return;
     if (first_feedback) ctr_event("capture commit",ctr_pending_cap,0);
     unsigned long long start=CTR_START();
+    if (ctr_pending_same) {
+        /* No new image: the bank keeps its contents and serial. */
+        ctr_pending_same=0;
+        g_cap_bank=ctr_pending_bank;
+        ctr_pending_bank=NULL;
+        g_cap_ofs=0; g_cap_w=SCREEN_W; g_cap_h=SCREEN_H;
+        bw_io_write32(G2D_HW_DISPCAPCNT,ctr_pending_cap&0x7fffffffu);
+        CTR_END(METRIC_FINISH,start);
+        return;
+    }
+    if (ctr_logo_ready) {
+        extern int gx_title_show_late(void);
+        ctr_logo_ready=0;
+        if (!pica_feedback_shown() && !gx_title_show_late()) {
+            G2dHwState hw;
+            g2d_hw_state_from_dsmem(&hw);
+            ctr_capture_screens(&hw,ctr_logo_lcd[0],ctr_logo_lcd[1]);
+        }
+    }
     if (ctr_history_lcd) {
         extern int ctr_present_queue_history(void);
         pica_feedback_wait();
@@ -317,10 +371,15 @@ void ctr_pica_commit(void)
 #endif
 int ctr_pica_capture(u8 *top, u8 *bottom, int skip)
 {
-    extern void pica_history_display(int enable);
+    extern void pica_history_display(int enable), gx_lcd_settle(void);
+    gx_lcd_settle();
     pica_history_display(0);
     const u32 cap = bw_io_read32(G2D_HW_DISPCAPCNT);
     if (!(cap&0x80000000u)) {
+        extern void gx_title_close(void);
+        pica_feedback_sync();
+        ctr_trail_missed=0;
+        if (!skip) gx_title_close();
         if (skip) return 0;
         if (ctr_field_screen(top,bottom)) return 1;
 #if defined(__arm__) && !defined(CTR_NO_MENU_LAYERS)
@@ -330,6 +389,11 @@ int ctr_pica_capture(u8 *top, u8 *bottom, int skip)
             return 1;
         }
 #endif
+        if (ctr_solid_screen(top,bottom)) {
+            ctr_present_eye(NULL);
+            g_main_blend3d=0;
+            return 1;
+        }
         /* One register sample per reporting interval, only for wide scenes
          * that had to be read back for software composition. */
         if (ctr_collect && ctr_scene_wide()) {
@@ -341,44 +405,64 @@ int ctr_pica_capture(u8 *top, u8 *bottom, int skip)
         }
         return 0;
     }
-    if (cap != 0xc033040cu && cap != 0xc0330808u) return 0;
+    if (cap != 0xc033040cu && cap != 0xc0330808u) goto plain;
     const u32 dc = bw_io_read32(BW_DS_IO_BASE);
     if ((dc & ~0x800u) != 0x001e0118u || g_gpu_export || g_bg_only ||
         g_shift_x || g_shift_y || g_obj_dx || g_obj_dy || g_hide_main_bgs ||
-        g_zero_out || !top || !bottom) return 0;
+        g_zero_out || !top || !bottom) goto plain;
     G2dHwState hw;
     g2d_hw_state_from_dsmem(&hw);
     if (!hw.io || !hw.pal || !hw.oam || !hw.capture_bank[3] ||
         hw.lcdc_bank[3] != hw.capture_bank[3] || bw_rd16(hw.io+REG_BG0CNT)!=1 ||
-        bw_rd16(hw.io+REG_BG0HOFS) || bw_rd16(hw.io+0x50)) return 0;
+        bw_rd16(hw.io+REG_BG0HOFS) || bw_rd16(hw.io+0x50)) goto plain;
     const u16 bd=bw_rd16(hw.pal);
-    if ((bd & 0x7fff) != 0x7fff) return 0;
+    if ((bd & 0x7fff) != 0x7fff) goto plain;
     PicaTileLayer overlay, *layer=NULL;
     if (dc&0x800u) {
         if (!hw.bg_page[0][0] || bw_rd16(hw.io+0x0e)!=0x104 ||
-            bw_rd32(hw.io+0x1c)) return 0;
+            bw_rd32(hw.io+0x1c)) goto plain;
         overlay.map=hw.bg_page[0][0]+0x800;
         overlay.chars[0]=hw.bg_page[0][1];
         overlay.chars[1]=hw.bg_page[0][2];
         overlay.palette=hw.pal;
         layer=&overlay;
     }
+    /* An update nobody sees only has to age the trail. The next capture
+     * blends for both, and the game still finds its capture finished. */
+    if (skip && ctr_title_fast && ctr_trail_missed<2 && pica_feedback_ready()) {
+        ++ctr_trail_missed;
+        ++ctr_trail_skips;
+        ctr_present_eye(NULL);
+        ctr_pending_bank=hw.capture_bank[3];
+        ctr_pending_cap=cap;
+        ctr_pending_same=1;
+        return 1;
+    }
+    ctr_logo_ready=!skip && ctr_logo_prepare(&hw,!(bw_rd16(hw.io+REG_POWCNT1)&0x8000u));
+    pica_feedback_title(ctr_logo_ready,ctr_trail_missed);
+    ctr_trail_missed=0;
     unsigned long long start=CTR_START();
     static int first_attempt=1;
     if (first_attempt) { first_attempt=0; ctr_event("capture begin",cap,skip); }
-    if (!ctr_scene_feedback(layer,0xffffffffu,(cap>>8)&31,hw.capture_bank[3])) return 0;
+    if (!ctr_scene_feedback(layer,0xffffffffu,(cap>>8)&31,hw.capture_bank[3])) { ctr_logo_ready=0; goto plain; }
     CTR_END(METRIC_DRAW,start);
     if (first_feedback) ctr_event("capture submitted",cap,skip);
-    if (!skip && !ctr_capture_screens(&hw,top,bottom)) {
+    if (!skip && !ctr_logo_ready && !ctr_capture_screens(&hw,top,bottom)) {
         pica_feedback_finish(0);
         return 0;
     }
-    pica_history_display(!skip && (bw_rd16(hw.io+REG_POWCNT1)&0x8000u) &&
-                         !bw_rd16(hw.io+REG_MASTER_BRIGHT));
+    pica_history_display(ctr_logo_ready || (!skip && (bw_rd16(hw.io+REG_POWCNT1)&0x8000u) &&
+                         !bw_rd16(hw.io+REG_MASTER_BRIGHT)));
+    ctr_logo_lcd[0]=top; ctr_logo_lcd[1]=bottom;
     if (ctr_collect) ++ctr_gpu_captures;
     ctr_present_eye(NULL);
     ctr_pending_bank=hw.capture_bank[3];
     ctr_pending_cap=cap;
     return 1;
+plain:
+    /* Anything else may read the bank as the DS left it. */
+    pica_feedback_sync();
+    ctr_trail_missed=0;
+    return 0;
 }
 #endif

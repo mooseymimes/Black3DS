@@ -28,16 +28,27 @@ static void cadence_init(bool old)
 static struct {
     u64 draw_start, lead, last_shown;
     unsigned planned, late, doubles, early;
-    bool old, smooth, paired;
-    unsigned pressure, recovered;
+    bool old, full, smooth, paired, double_skip, stereo_recovery;
+    unsigned pressure, recovered, heavy;
 } cadence;
 
-static void cadence_scene(bool battle,bool smooth)
+/* Battles and the GPU menus are full rate: every update is shown while
+ * it can keep up. */
+static void cadence_scene(bool full,bool smooth)
 {
+    cadence.full=full;
     cadence.lead=cadence.draw_start=0;
-    cadence.smooth=battle && smooth && cadence.old && diag.half_rate;
+    cadence.smooth=full && smooth && cadence.old && diag.half_rate;
     cadence.paired=false;
-    cadence.pressure=cadence.recovered=0;
+    cadence.double_skip=cadence.stereo_recovery=false;
+    cadence.pressure=cadence.recovered=cadence.heavy=0;
+}
+
+/* Use the eyes actually sent to the LCD. A flat UI can leave the
+ * physical depth slider at 100% for the entire scene. */
+static inline void cadence_submit(bool stereo)
+{
+    cadence.stereo_recovery=CTR_SPRINT_ACTIVE && stereo && cadence.double_skip;
 }
 
 static u64 cadence_wake(u64 before,u64 deadline,unsigned skipped)
@@ -57,15 +68,25 @@ static u64 cadence_wake(u64 before,u64 deadline,unsigned skipped)
         }
         const u64 decay=FRAME_TICKS/32;
         cadence.lead=cadence.lead>decay ? cadence.lead-decay : 0;
-        if (extra>cadence.lead)
-            cadence.lead=extra>FRAME_TICKS*3/8 ? FRAME_TICKS*3/8 : extra;
+        u64 cap=FRAME_TICKS*3/8;
+        /* Some field views need more than 23 ms, even with a very
+         * short logic-only tick. Reclaim slack only after three such
+         * draws, never for an isolated load, battle or scripted run.
+         * Keep the next pair on its original absolute deadline. */
+        if (cadence.old && !cadence.paired && !diag.enabled && CTR_SPRINT_ACTIVE) {
+            if (extra>cap && extra<FRAME_TICKS) {
+                if (cadence.heavy<4) ++cadence.heavy;
+            } else if (cadence.heavy) --cadence.heavy;
+            if (cadence.heavy>=3) cap=FRAME_TICKS*3/4;
+        }
+        if (extra>cadence.lead) cadence.lead=extra>cap ? cap : extra;
     }
     return skipped==1 ? deadline-cadence.lead : deadline;
 }
 
-static bool cadence_skip(u64 now,u64 deadline,unsigned skipped,bool battle)
+static bool cadence_skip(u64 now,u64 deadline,unsigned skipped,bool full)
 {
-    const bool pair=diag.half_rate && (!battle || cadence.paired);
+    const bool pair=diag.half_rate && (!full || cadence.paired);
     const bool planned=pair && !skipped;
     /* Spread catch-up skips apart. Two in a row change field parity
      * and cost at least three updates between LCD submissions. Retain
@@ -75,13 +96,26 @@ static bool cadence_skip(u64 now,u64 deadline,unsigned skipped,bool battle)
      * display periods. Keep the second skip for severe overload. */
     const bool overdue=CTR_SPRINT_ACTIVE && skipped && cadence.last_shown &&
         now>=cadence.last_shown+2*FRAME_TICKS;
-    const u64 limit=skipped ? (overdue ? 3 : 2)*FRAME_TICKS :
-                    battle ? 3*FRAME_TICKS/4 : FRAME_TICKS;
+    u64 limit=skipped ? (overdue ? 3 : 2)*FRAME_TICKS :
+              full ? 3*FRAME_TICKS/4 : FRAME_TICKS;
+    /* A second skip flips which half of the field pair draws the next
+     * scene. The expensive GX tick can now precede the skip decision
+     * instead of following it. Give the next pair half a tick of
+     * hysteresis to avoid two three-tick gaps in a row just because the
+     * work changed sides. Keep the original absolute deadlines, the
+     * overdue LCD rule, and catch-up for sustained overload. */
+    const bool field=CTR_SPRINT_ACTIVE && cadence.old && pair && !full && !diag.enabled;
+    if (field && skipped==1 && !overdue && cadence.stereo_recovery)
+        limit+=FRAME_TICKS/2;
     const bool skip=!diag.due && skipped<2 && (planned || now>=deadline+limit);
+    if (!skip) {
+        cadence.double_skip=field && skipped==2;
+        cadence.stereo_recovery=false;
+    }
     /* A single SD hiccup can cost two consecutive displays. Wait for
      * sustained misses before giving two battle updates one LCD budget.
      * Never count planned skips or force a diagnostic capture to wait. */
-    if (battle && cadence.smooth && !pair && !diag.due) {
+    if (full && cadence.smooth && !pair && !diag.due) {
         if (skip) cadence.pressure+=2;
         else if (cadence.pressure) --cadence.pressure;
         if (cadence.pressure>=8) cadence.paired=true;

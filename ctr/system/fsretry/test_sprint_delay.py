@@ -15,6 +15,8 @@ driver = r"""
 static int starts, beside;
 const char *bw_data_root(void) { return "data"; }
 int bw_thread_beside(void) { return beside; }
+void bw_shared_lock(void) {}
+void bw_shared_unlock(void) {}
 void ctr_event(const char *stage,unsigned id,unsigned value) {}
 void ctr_sprint_start(const char *root)
 {

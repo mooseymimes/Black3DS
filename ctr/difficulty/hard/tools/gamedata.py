@@ -1,4 +1,4 @@
-"""Pokemon Black game data: species (personal), level-up learnsets, moves, Gen 5 type chart."""
+"""IRBO game data: species (personal), level-up learnsets, moves, Gen 5 type chart."""
 import struct
 
 from ndsrom import Narc

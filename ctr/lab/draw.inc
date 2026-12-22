@@ -173,7 +173,7 @@ static void lab_upper_draw(void)
         if (lab.row==2) hint="POOL LIMITS RANDOM PICKS ONLY";
         if (lab.row==3) hint="START WITH THIS WEATHER";
         if (lab.row==4) {
-            static const char *const room[]={"NO STARTING ROOM","SLOWER POKEMON MOVE FIRST",
+            static const char *const room[]={"NO STARTING ROOM","SLOWER BATTLERS MOVE FIRST",
                 "SWAP DEFENSE AND SP. DEFENSE","DISABLE HELD ITEMS","ROLL ONE OF THE THREE ROOMS"};
             hint=room[r->room];
         }
@@ -247,7 +247,7 @@ static void lab_team_draw(void)
         lab_ball(128,85,26,LAB_CORAL,INK,PAPER);
         lab_center(128,128,"USE SAVED LEVELS AND MOVES",INK);
     }
-    lab_button(5,152,"A",lab.option==5 ? "PICK POKEMON" : "CHANGE",SKY);
+    lab_button(5,152,"A",lab.option==5 ? "PICK MEMBER" : "CHANGE",SKY);
     lab_button(160,91,"B","DONE",PAPER);
 }
 

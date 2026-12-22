@@ -17,10 +17,15 @@ static int ctr_trainer_layout(const Engine *e,u32 n,u16 cnt)
  * before the shift puts negative positions outside either 256-pixel map.
  * The caller allocated transparent pixels for the clipped parts. */
 static int ctr_trainer_affine(const Engine *e,u32 n,u16 cnt,u8 *px,RasMemo *mm,
-                              G2dAffine m,s32 rx,s32 ry)
+                              G2dAffine m,s32 rx,s32 ry,u32 *scratch)
 {
     const u8 *map=e->bgv+screen_base(e,cnt);
-    u32 colors[256];
+    /* Cache one colour-expanded tile per source column (row for steep
+     * rotations). Adjacent scanlines usually sample the same cells. All
+     * tags expire on return, including after a palette or look change. */
+    u32 *colors=scratch+32*64, *tags=colors+256;
+    memset(tags,0xff,32*sizeof *tags);
+    const int vertical=abs((int)m.pc)>abs((int)m.pa);
     colors[0]=0;
     for (unsigned i=1;i<256;++i) put_rgb((u8 *)(colors+i),e->bg_colors[i]);
     for (unsigned y=0;y<SCREEN_H;++y,rx+=m.pb,ry+=m.pd) {
@@ -28,19 +33,30 @@ static int ctr_trainer_affine(const Engine *e,u32 n,u16 cnt,u8 *px,RasMemo *mm,
         for (unsigned x=0;x<SCREEN_W;++x,sx+=m.pa,sy+=m.pc,px+=4) {
             unsigned u=(u32)sx>>8,v=(u32)sy>>8;
             if ((u|v)>=256) continue;
-            unsigned entry=bw_rd16(map+64*(v>>3)+2*(u>>3));
-            if (mm->entry!=entry) {
-                g2d_bg_tile(&e->ncgr[n],G2D_SCR_TILE(entry),G2D_SCR_HFLIP(entry),
-                            G2D_SCR_VFLIP(entry),mm->tile);
-                mm->entry=entry;
-                player_tile(e->bg_pal_raw,mm);
+            unsigned slot=(vertical ? v : u)>>3, cell=(v>>3)*32+(u>>3);
+            u32 *tile=scratch+slot*64;
+            if (tags[slot]!=cell) {
+                tags[slot]=cell;
+                unsigned entry=bw_rd16(map+2*cell);
+                if (mm->entry!=entry) {
+                    g2d_bg_tile(&e->ncgr[n],G2D_SCR_TILE(entry),G2D_SCR_HFLIP(entry),
+                                G2D_SCR_VFLIP(entry),mm->tile);
+                    mm->entry=entry;
+                    player_tile(e->bg_pal_raw,mm);
+                }
+                if (!mm->rgb_ok) {
+                    for (unsigned i=0;i<64;++i) tile[i]=colors[mm->tile[i]];
+                } else {
+                    for (unsigned i=0;i<64;++i) {
+                        tile[i]=0;
+                        if (mm->tile[i]) {
+                            memcpy(tile+i,mm->rgb+3*i,3);
+                            ((u8 *)(tile+i))[3]=255;
+                        }
+                    }
+                }
             }
-            unsigned at=(v&7)*8+(u&7),index=mm->tile[at];
-            if (!mm->rgb_ok) memcpy(px,colors+index,4);
-            else if (index) {
-                memcpy(px,mm->rgb+3*at,3);
-                px[3]=255;
-            }
+            memcpy(px,tile+(v&7)*8+(u&7),4);
         }
     }
     return 1;

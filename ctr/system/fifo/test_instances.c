@@ -6,7 +6,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#define CTR_TEST_MONO
 #include "pica/pica.h"
+int pica_mono_stream;
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -38,7 +40,7 @@ int pica_rigid_available(void) { return 1; }
 void pica_rigid_flush(unsigned base,unsigned count)
 {
     assert(base>=CTR_RIGID_BASE && base+count<=PICA_CORNERS);
-    memcpy(gpu+base,buffer+base,count*sizeof(*gpu));
+    memcpy(pica_at(gpu,base),pica_at(buffer,base),count*pica_stride());
     ++uploads;
 }
 
@@ -70,10 +72,10 @@ static void submit(int stereo)
     assert(ctr_rigid_begin(scene.n_polys));
     assert(ctr_rigid.n==placements);
     /* No stale range can alias a newly reserved range. */
-    for (u32 mask=ctr_rigid.valid;mask;mask&=mask-1) {
-        const CtrResident *a=ctr_rigid.gpu+__builtin_ctz(mask);
-        for (u32 rest=mask&(mask-1);rest;rest&=rest-1) {
-            const CtrResident *b=ctr_rigid.gpu+__builtin_ctz(rest);
+    for (CtrRigidMask mask=ctr_rigid.valid;mask;mask&=mask-1) {
+        const CtrResident *a=ctr_rigid.gpu+ctr_rigid_index(mask);
+        for (CtrRigidMask rest=mask&(mask-1);rest;rest&=rest-1) {
+            const CtrResident *b=ctr_rigid.gpu+ctr_rigid_index(rest);
             assert(a->slot+a->mesh->count<=b->slot || b->slot+b->mesh->count<=a->slot);
         }
     }
@@ -90,7 +92,14 @@ static void submit(int stereo)
         const float *d=translation[i];
         for (u32 n=starts[i];n<starts[i+1];++n) {
             assert(elements[n]>=CTR_RIGID_BASE && elements[n]<PICA_CORNERS);
-            const PicaVertex *o=gpu+elements[n];
+            const PicaVertex *o=pica_at(gpu,elements[n]);
+            PicaVertex unpacked;
+            if (pica_mono_stream) {
+                PicaMonoVertex v;
+                memcpy(&v,o,sizeof v);
+                unpacked=(PicaVertex){v.x,v.y,v.z,v.w,v.u,v.v,0,v.r,v.g,v.b,v.a};
+                o=&unpacked;
+            }
             const G3dVertex *v=vertices+n;
             assert((o->x+d[0])*4096==v->x && (o->y+d[1])*4096==v->y);
             assert((o->z+d[2])*8192==v->z-v->w && (o->w+d[3])*4096==v->w);
@@ -146,8 +155,47 @@ int main(void)
             seed=seed*1664525u+1013904223u;
             instance(seed>>26,(s32)(seed&4095)-2048,(seed>>13)&3);
         }
-        submit((frame/23)&1);
+        pica_mono_stream=!((frame/23)&1);
+        submit(!pica_mono_stream);
     }
+    /* Cover every high residency bit, all 48 tail bindings, descriptor
+     * pressure with old hidden meshes, then a reversed live order. */
+    ctr_rigid_invalidate();
+    for (unsigned i=0;i<64;++i) meshes[i].count=i%3 ? 120 : 36;
+    for (unsigned pass=0;pass<6;++pass) {
+        begin();
+        for (unsigned j=0;j<48;++j) {
+            unsigned id=(pass>=2 ? 16 : 0)+(pass&1 ? 47-j : j);
+            instance(id,pass*13,meshes[id].count<48 ? 1 : 0);
+        }
+        pica_mono_stream=pass<4;
+        submit(!pica_mono_stream);
+        if (pass==4) assert(uploads==48);
+        assert(ctr_rigid.valid==(1ull<<48)-1 && ctr_rigid.bound==ctr_rigid.valid);
+        if (pass&1) assert(!uploads);
+    }
+    /* Repeat the mixed layout with independently changing origins
+     * and materials. A different submission order and a stride change
+     * must rebuild bins before looking up any vertex ranges. */
+    unsigned retained=ctr_layout_hits;
+    for (unsigned frame=0;frame<64;++frame) {
+        begin();
+        for (unsigned i=0;i<48;++i) {
+            unsigned id=(i+(frame>=32))%48;
+            instance(id,17+frame,meshes[id].count<48 ? 1+frame : 0);
+        }
+        pica_mono_stream=frame>=48;
+        submit(!pica_mono_stream);
+    }
+    assert(ctr_layout_hits-retained==61);
+    printf("%u retained 48-slot layouts with material, order and stride checks.\n",ctr_layout_hits-retained);
+    begin();
+    fx32 shift[4]={0};
+    for (unsigned i=0;i<48;++i) ctr_rigid_candidate(meshes,i*36,shift,NULL);
+    ctr_rigid_candidate(meshes+1,48*36,shift,NULL);
+    assert(ctr_rigid.candidates==48 && ctr_rigid_begin(640));
+    assert(ctr_rigid.n==48 && ctr_rigid.span[0].mesh==meshes+1);
+    puts("48 resident bindings, mono and stereo strides, priority, eviction and reorder passed.");
     assert(!ctr_rigid_begin(CTR_RIGID_BASE/4+1) && !ctr_rigid.valid);
     printf("32 placements in one upload, hidden/reordered draws retained, %u corners matched.\n",checks);
 }

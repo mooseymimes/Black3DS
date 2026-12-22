@@ -1,4 +1,9 @@
 #include "system/sortfast/translucent.inc"
+/* Lists reserved for the GPU must leave the polygon array before a sort,
+ * however small the scene is. */
+#ifndef CTR_OBJECTS
+#define CTR_OBJECTS 0
+#endif
 
 /* Reuse the wide renderer's conservative outcodes. A single inside
  * corner accepts the polygon. No new bounds or tests at the eye plane. */

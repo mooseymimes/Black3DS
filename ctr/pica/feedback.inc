@@ -10,6 +10,8 @@ typedef struct {
 typedef struct {
     PicaSurface layer;
     u8 map[32*24*2], chars[2][16384], palette[512];
+    unsigned used, blocks[24], banks[24];
+    u16 colors[256];
     int valid;
 } TileCache;
 static struct {
@@ -18,6 +20,8 @@ static struct {
     PicaVertex *quad;
     u16 mirror[256*192] __attribute__((aligned(4)));
     int state, history_ok, current, downloaded, queued;
+    int lazy, shown, missed; /* title: see pica_feedback_title */
+    u8 *stale;               /* the bank lacks history[current] */
     C3D_Tex *previous_image;
     u8 *pending_bank;
 } fx;
@@ -29,6 +33,18 @@ unsigned ctr_tempo_capture_count(void)
     tempo_captures=0;
     return n;
 }
+
+/* The title shows each capture from its texture, so its bank is filled only
+ * when something else is about to read it. `missed` counts the updates since
+ * the last capture, whose trail the next blend has to make up for. */
+static int title_show(C3D_Tex *trail,int append);
+void pica_feedback_title(int lazy,int missed)
+{
+    fx.lazy=lazy;
+    fx.missed=missed;
+}
+int pica_feedback_shown(void) { return fx.shown; }
+int pica_feedback_ready(void) { return fx.state>0 && fx.history_ok && !fx.pending_bank; }
 
 /* The game can write through previously returned VRAM pointers. Check
  * every byte before reusing the resident trail, one ARM11 line per loop. */
@@ -142,11 +158,14 @@ static inline unsigned tile_offset(unsigned x,unsigned y)
 /* The active image ends before the texture's clamp boundary. Linear
  * sampling at 240 lines reaches one texel past row 191. Extend that
  * row once per upload, including uploads cached at the lower resolution. */
-static void flush_overlay(u16 *dst)
+static void flush_overlay(u16 *dst,unsigned first,unsigned end)
 {
-    for (unsigned x=0;x<256;++x)
-        dst[tile_offset(x,192)]=dst[tile_offset(x,191)];
-    GSPGPU_FlushDataCache(dst,256*200*sizeof(*dst));
+    if (end==24) {
+        for (unsigned x=0;x<256;++x)
+            dst[tile_offset(x,192)]=dst[tile_offset(x,191)];
+        ++end;
+    }
+    GSPGPU_FlushDataCache(dst+first*2048,(end-first)*2048*sizeof(*dst));
 }
 
 static inline u16 pica_5551(unsigned v)
@@ -180,40 +199,64 @@ static C3D_Tex *tile_texture(TileCache *tc, const PicaTileLayer *in)
         tc->valid=0;
         if (!make_surface(&tc->layer,0,0)) return NULL;
     }
-    static const u8 empty[16384]={0};
-    unsigned chars[32]={0},palettes=0;
-    int changed=!tc->valid;
-    for (unsigned page=0;page<2;++page) {
-        const u8 *src=in->chars[page] ? in->chars[page] : empty;
-        u8 *old=tc->chars[page];
-        if (!tc->valid) { memcpy(old,src,16384); continue; }
-        if (!memcmp(old,src,16384)) continue;
-        changed=1;
-        for (unsigned b=0;b<16;++b,old+=1024,src+=1024) {
-            if (!memcmp(old,src,1024)) continue;
-            unsigned mask=0;
-            for (unsigned j=0;j<32;++j) {
-                if (!memcmp(old+32*j,src+32*j,32)) continue;
-                memcpy(old+32*j,src+32*j,32);
-                mask|=1u<<j;
+    static const u8 empty[1024]={0};
+    /* Retain one dependency mask per screen row. Most of the 32 KiB
+     * character area is unrelated to the visible HUD. Rebuild the mask
+     * from the current map before validating any newly visible blocks. */
+    unsigned rows=0;
+    if (!tc->valid || memcmp(tc->map,in->map,sizeof tc->map)) {
+        tc->used=0;
+        for (unsigned y=0;y<24;y++) {
+            const u8 *row=in->map+y*64;
+            if (!tc->valid || memcmp(tc->map+y*64,row,64)) {
+                rows|=1u<<y;
+                unsigned blocks=0,banks=0;
+                for (unsigned x=0;x<64;x+=2) {
+                    unsigned entry=row[x]|row[x+1]<<8;
+                    blocks|=1u<<((entry>>5)&31);
+                    banks|=1u<<(entry>>12);
+                }
+                tc->blocks[y]=blocks;
+                tc->banks[y]=banks;
             }
-            chars[page*16+b]=mask;
+            tc->used|=tc->blocks[y];
         }
     }
+    unsigned chars[32]={0},changed=0,palettes=0;
+    for (unsigned seen=tc->used;seen;seen&=seen-1) {
+        const unsigned block=__builtin_ctz(seen), page=block>>4, off=(block&15)*1024;
+        const u8 *src=in->chars[page] ? in->chars[page]+off : empty;
+        u8 *old=tc->chars[page]+off;
+        if (!tc->valid) { memcpy(old,src,1024); continue; }
+        if (!memcmp(old,src,1024)) continue;
+        changed|=1u<<block;
+        unsigned mask=0;
+        for (unsigned j=0;j<32;++j) {
+            if (!memcmp(old+32*j,src+32*j,32)) continue;
+            memcpy(old+32*j,src+32*j,32);
+            mask|=1u<<j;
+        }
+        chars[block]=mask;
+    }
     if (!tc->valid || memcmp(tc->palette,in->palette,sizeof tc->palette)) {
-        for (unsigned i=0;i<16;++i)
-            if (memcmp(tc->palette+32*i+2,in->palette+32*i+2,30))
-                palettes|=1u<<i;
+        for (unsigned i=0;i<16;++i) {
+            if (tc->valid && !memcmp(tc->palette+32*i+2,in->palette+32*i+2,30)) continue;
+            palettes|=1u<<i;
+            tc->colors[i*16]=0;
+            for (unsigned j=i*16+1;j<i*16+16;++j)
+                tc->colors[j]=pica_5551(in->palette[2*j]|in->palette[2*j+1]<<8);
+        }
         memcpy(tc->palette,in->palette,sizeof tc->palette);
     }
-    if (!changed && !palettes && !memcmp(tc->map,in->map,sizeof tc->map))
-        return &tc->layer.tex;
-    u16 colors[256];
-    for (unsigned i=0;i<256;++i)
-        colors[i]=(i&15) ? pica_5551(tc->palette[2*i]|tc->palette[2*i+1]<<8) : 0;
+    if (!changed && !palettes && !rows) return &tc->layer.tex;
     u16 *dst=tc->layer.tex.data;
     unsigned first=32*24,end=0;
     for (unsigned k=0;k<32*24;++k) {
+        if (!(k&31) && !(rows&(1u<<(k>>5))) &&
+            !(tc->blocks[k>>5]&changed) && !(tc->banks[k>>5]&palettes)) {
+            k+=31;
+            continue;
+        }
         unsigned entry=in->map[2*k]|in->map[2*k+1]<<8;
         if (tc->valid && tc->map[2*k]==in->map[2*k] && tc->map[2*k+1]==in->map[2*k+1] &&
             !(chars[(entry>>5)&31]&(1u<<(entry&31))) && !(palettes&(1u<<(entry>>12))))
@@ -221,7 +264,7 @@ static C3D_Tex *tile_texture(TileCache *tc, const PicaTileLayer *in)
         tc->map[2*k]=in->map[2*k];
         tc->map[2*k+1]=in->map[2*k+1];
         const u8 *src=tc->chars[(entry>>9)&1]+(entry&511)*32;
-        const u16 *pal=colors+((entry>>8)&240);
+        const u16 *pal=tc->colors+((entry>>8)&240);
         tile_decode(dst+k*64,src,pal,entry);
         if (!end) first=k;
         end=k+1;
@@ -242,6 +285,7 @@ static C3D_Tex *feedback_source(const u16 *bank)
 {
     if (fx.history_ok && feedback_matches(bank))
         return &fx.history[fx.current].tex;
+    fx.stale=NULL;           /* the game wrote its own image */
     u16 *dst=fx.seed.tex.data;
     for (unsigned y=0;y<192;++y)
         for (unsigned x=0;x<256;++x) {
@@ -280,6 +324,7 @@ int pica_feedback(unsigned used, const PicaTileLayer *overlay, unsigned backdrop
     C3D_RenderTargetClear(next->rt,C3D_CLEAR_COLOR,backdrop,0);
     C3D_FrameDrawOn(fx.world.rt);
     C3D_AlphaTest(true,GPU_GREATER,scene.alpha);
+    battle_prepare_draw();
     flush_geometry(used);
     draw_eye(64,0);
 
@@ -302,13 +347,17 @@ int pica_feedback(unsigned used, const PicaTileLayer *overlay, unsigned backdrop
     C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
     feedback_rect(&fx.world.tex);
     if (fg) feedback_rect(fg);
-    C3D_BlendingColor((weight*16)*0x01010101u);
+    /* The old image's share. Blended every update its mean age is
+     * share/(1-share) updates. Keep that age when some were skipped. */
+    float share=weight/16.f;
+    share/=share+(1+fx.missed)*(1.f-share);
+    C3D_BlendingColor((unsigned)(share*256.f+.5f)*0x01010101u);
     /* DS capture truncates the weighted 5-bit channels. RGB5A1 rounds.
      * Centre the quantisation bins in the TEV before blending history. */
     if (weight==4 || weight==8) {
         env=C3D_GetTexEnv(0);
         C3D_TexEnvSrc(env,C3D_RGB,GPU_TEXTURE0,GPU_CONSTANT,0);
-        C3D_TexEnvColor(env,(weight==4 ? 12u : 4u)*0x010101u);
+        C3D_TexEnvColor(env,(unsigned)((weight==4 ? 3.f : 2.f)/share+.5f)*0x010101u);
         C3D_TexEnvFunc(env,C3D_RGB,GPU_SUBTRACT);
     }
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_CONSTANT_ALPHA,
@@ -322,7 +371,9 @@ int pica_feedback(unsigned used, const PicaTileLayer *overlay, unsigned backdrop
     /* In-frame transfers are ordered on the same GX queue. Flush the
      * render target, then let the readback overlap lower LCD and audio.
      * Nothing writes the old DS bank until pica_feedback_finish. */
-    fx.queued=CTR_TEMPO_ACTIVE && C3Di_RenderQueueWaitDone;
+    fx.lazy=fx.lazy && C3Di_RenderQueueWaitDone && history!=&fx.seed.tex;
+    fx.shown=fx.lazy && title_show(&next->tex,1);
+    fx.queued=!fx.lazy && CTR_TEMPO_ACTIVE && C3Di_RenderQueueWaitDone;
     if (fx.queued) {
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
         feedback_transfer(next);
@@ -340,6 +391,7 @@ int pica_feedback(unsigned used, const PicaTileLayer *overlay, unsigned backdrop
 void pica_feedback_wait(void)
 {
     if (!fx.pending_bank || fx.downloaded) return;
+    if (fx.lazy) { C3Di_RenderQueueWaitDone(); return; }
     if (fx.queued) {
         C3Di_RenderQueueWaitDone();
         fx.queued=0;
@@ -348,13 +400,40 @@ void pica_feedback_wait(void)
     fx.downloaded=1;
 }
 
+/* Fill the bank with the newest finished capture. Safe while the next one
+ * is still drawing: that goes to the other surface. */
+void pica_feedback_sync(void)
+{
+    u8 *bank=fx.stale;
+    if (!bank) return;
+    fx.stale=NULL;
+    /* The game may already have filled this memory with something new. */
+    if (!feedback_matches((const u16 *)bank)) { fx.history_ok=0; return; }
+    C3Di_RenderQueueWaitDone();
+    feedback_transfer(&fx.history[fx.current]);
+    GSPGPU_InvalidateDataCache(readback,sizeof fx.mirror);
+    feedback_publish(__builtin_assume_aligned(bank,4),readback);
+}
+
 void pica_feedback_finish(int commit)
 {
     u8 *bank=fx.pending_bank;
     if (!bank) return;
+    if (fx.lazy) {
+        /* The LCD finish waits for this queue. Without one, wait here:
+         * the next swap reuses the vertices. */
+        if (!fx.shown) C3Di_RenderQueueWaitDone();
+        fx.lazy=fx.shown=0;
+        fx.pending_bank=NULL;
+        if (!commit) { fx.previous_image=NULL; return; }
+        fx.current^=1;
+        fx.stale=bank;
+        return;
+    }
     pica_feedback_wait();
     fx.pending_bank=NULL;
     if (!commit) { fx.previous_image=NULL; return; }
+    fx.stale=NULL;
     /* Convert two RGB5A1 texels at a time. Mask both lanes after shifting
      * to prevent colour bits from leaking into the adjacent pixel. */
     /* The DS bank and the change detector need the same bytes. Write

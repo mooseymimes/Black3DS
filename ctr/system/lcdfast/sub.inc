@@ -28,11 +28,13 @@ static void ctr_sub_fade(u8 *dst, const u8 *src, unsigned mb)
  * backbuffer can catch up across any number of intermediate images. */
 static unsigned ctr_sub_bands[24];
 
+static CtrSubImage ctr_sub;
+static u32 ctr_logo_rows;
+
 /* One writer at a time, including calls on the compositor worker. Only
  * direct LCD submissions may borrow the cache until the end of this frame. */
 static const u8 *ctr_sub_render(EngineJobs *j, unsigned *version)
 {
-    static CtrSubImage s;
     static u8 faded[SCREEN_PX * 4];
     static unsigned faded_mb, displayed_mb, revision;
     static int previous_panel;
@@ -43,38 +45,40 @@ static const u8 *ctr_sub_render(EngineJobs *j, unsigned *version)
         (dc & 0x30080u) == 0x10000u && j->hw->pal && j->hw->oam;
     if (!use) {
         previous_panel=0;
-        s.valid = 0;
+        ctr_sub.valid = 0;
         j->sub_rc = render_engine(j->hw, G2D_HW_SUB, j->sub_scale, NULL,
                                   j->sub_out, &j->sub_flags, NULL, 1);
         return NULL;
     }
     j->sub_rc = 0;
     g_gpu_skipped[1] = 0;
+    ctr_logo_rows = 0;
     const unsigned menu=ctr_menu_layout(regs);
     /* Check the old layout before updating the snapshot. Its page
      * comparison also invalidates the menu background on tile edits. */
-    int reuse=menu && s.valid && ctr_menu_layout(s.regs)==menu &&
-        (menu!=CTR_FIELD_MENU || bw_rd16(s.regs+REG_BLDCNT)==bw_rd16(regs+REG_BLDCNT)) &&
-        (s.mapped&menu)==menu && !memcmp(s.regs+0x10,regs+0x10,16) &&
-        (menu!=CTR_BATTLE_AFFINE || !memcmp(s.regs+0x30,regs+0x30,16));
+    int reuse=menu && ctr_sub.valid && ctr_menu_layout(ctr_sub.regs)==menu &&
+        (menu!=CTR_FIELD_MENU || bw_rd16(ctr_sub.regs+REG_BLDCNT)==bw_rd16(regs+REG_BLDCNT)) &&
+        (ctr_sub.mapped&menu)==menu && !memcmp(ctr_sub.regs+0x10,regs+0x10,16) &&
+        (menu!=CTR_BATTLE_AFFINE || !memcmp(ctr_sub.regs+0x30,regs+0x30,16));
     int reuse_pixels=CTR_PANEL_ACTIVE && reuse && previous_panel;
-    unsigned bands=reuse_pixels ? ctr_panel_changes(s.oam,j->hw->oam+1024) : ~0u;
-    const int same = ctr_sub_same(&s, j->hw, menu, &reuse, &reuse_pixels, &bands);
+    unsigned bands=reuse_pixels ? ctr_panel_changes(ctr_sub.oam,j->hw->oam+1024) : ~0u;
+    unsigned bg_edits=0;
+    const int same = ctr_sub_same(&ctr_sub, j->hw, menu, &reuse, &reuse_pixels, &bands, &bg_edits);
     if (!same) {
         previous_panel=0;
-        if ((s.mapped&menu)!=menu ||
-            !ctr_menu_render(&s,j->hw,menu,reuse,reuse && reuse_pixels ? bands : ~0u,
-                             &previous_panel))
+        if ((ctr_sub.mapped&menu)!=menu ||
+            !ctr_menu_render(&ctr_sub,j->hw,menu,reuse,reuse && reuse_pixels ? bands : ~0u,
+                             bg_edits,&previous_panel))
             j->sub_rc = render_engine(j->hw, G2D_HW_SUB, 1, NULL,
-                                      s.rgba, &s.flags, NULL, -3);
-        s.valid = j->sub_rc == 0;
+                                      ctr_sub.rgba, &ctr_sub.flags, NULL, -3);
+        ctr_sub.valid = j->sub_rc == 0;
         faded_mb = 0;
     }
-    j->sub_flags = s.flags;
-    if (!s.valid) return NULL;
+    j->sub_flags = ctr_sub.flags;
+    if (!ctr_sub.valid) return NULL;
     unsigned mb = ctr_lcd_brightness(bw_rd16(regs + REG_MASTER_BRIGHT));
     if (mb && faded_mb != mb) {
-        ctr_sub_fade(faded, s.rgba, mb);
+        ctr_sub_fade(faded, ctr_sub.rgba, mb);
         faded_mb = mb;
     }
     if (!same || mb != displayed_mb) {
@@ -89,7 +93,7 @@ static const u8 *ctr_sub_render(EngineJobs *j, unsigned *version)
         displayed_mb = mb;
     }
     if (version) *version = revision;
-    return mb ? faded : s.rgba;
+    return mb ? faded : ctr_sub.rgba;
 }
 
 static void ctr_sub_frame(EngineJobs *j)

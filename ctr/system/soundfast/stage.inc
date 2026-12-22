@@ -11,9 +11,7 @@ void CTR_STAGE(Chan *c, CTR_SAMPLE *samples, u32 ticks)
     }
     while (samples < end) {
         const unsigned byte = *src++;
-        ctr_adpcm_nibble(&d, byte & 15);
-        *samples++ = d.pcm;
-        ctr_adpcm_nibble(&d, byte >> 4);
+        *samples++ = ctr_adpcm_pair(&d, byte);
         *samples++ = d.pcm;
     }
     if (samples == end) {

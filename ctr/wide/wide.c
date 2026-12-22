@@ -101,6 +101,20 @@ int ctr_view_mono_field(void)
     return active;
 }
 
+/* Near the wall of a room only one side has geometry past the edge. The
+ * other margin is as empty as the space beyond that wall. Refusing such a
+ * view costs a readback and software composition for the whole visit. */
+int ctr_rooms = 1;
+unsigned ctr_room_views;
+
+int ctr_view_accepts(const CtrViewStats *s)
+{
+    if (!s->n || s->farthest-s->closest < s->farthest/32) return 0;
+    if (s->left && s->right) return 1;
+    return ctr_rooms && (s->left || s->right) && bw_overlay_is_loaded(21) &&
+           !(bw_overlay_is_loaded(93) && bw_overlay_is_loaded(94));
+}
+
 int ctr_view_finish(const CtrViewStats *s)
 {
     active = visible = 0;
@@ -108,11 +122,12 @@ int ctr_view_finish(const CtrViewStats *s)
     pending = left_frame = NULL;
     /* Juniper's introduction also uses a perspective matrix, to place
      * billboards on a flat DS background. Require both real depth and
-     * actual geometry outside both edges before exposing the margins. */
-    if (!s->n || !s->left || !s->right || s->farthest-s->closest < s->farthest/32) {
+     * actual geometry outside the edges before exposing the margins. */
+    if (!ctr_view_accepts(s)) {
         focus = 0;
         return 0;
     }
+    if (!s->left || !s->right) ++ctr_room_views;
 
     unsigned style = ctr_stereo_style <= STYLE_OFF ? ctr_stereo_style : STYLE_AUTO;
     unsigned strength = eidos3ds_depth > 100 ? 100 : eidos3ds_depth;

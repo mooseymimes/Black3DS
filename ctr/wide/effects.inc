@@ -30,6 +30,34 @@ static void ctr_extend_sheet(G3dVertex *v)
     }
 }
 
+/* Nuvema's bird scene ends with a perspective shaft of sunlight.
+ * Continue the clamped edge beyond the left border in model space.
+ * Extrapolating W and S with XYZ keeps the animated flare in place. */
+static inline void ctr_extend_sunlight(G3dGeom *g)
+{
+    if (!g->n_polys || g->n_idx<4 || g->n_verts<4) return;
+    const G3dPoly *p=g->polys+g->n_polys-1;
+    if (p->count!=4 || p->first!=g->n_idx-4 || p->teximage>>16!=0x19ba ||
+        (p->attr & ~0x001f0000u)!=0x02008081u) return;
+    G3dVertex *v=g->verts+g->n_verts-4;
+    for (unsigned i=0;i<4;++i) {
+        if (g->idx[p->first+i]!=g->n_verts-4+i || v[i].ctr_perspective!=1 ||
+            v[i].s!=((i==1 || i==2) ? 1024 : 0) || v[i].t!=(i<2 ? 1024 : -1024) ||
+            v[i].w<=0 || v[i].w>0x3fffffff ||
+            v[i].x>0x3fffffff || v[i].x< -0x3fffffff ||
+            v[i].y>0x3fffffff || v[i].y< -0x3fffffff ||
+            v[i].z>0x3fffffff || v[i].z< -0x3fffffff) return;
+    }
+    for (unsigned i=0;i<2;++i) {
+        G3dVertex *a=&v[3*i], *b=&v[1+i];
+        a->x+=(a->x-b->x)/2;
+        a->y+=(a->y-b->y)/2;
+        a->z+=(a->z-b->z)/2;
+        a->w+=(a->w-b->w)/2;
+        a->s=-512;
+    }
+}
+
 #ifdef __3DS__
 /* Record vertex offsets, never pointers into the growable GX list.
  * FreeNodeHeap is the game's symbol for the SPL particle draw call. */
@@ -60,6 +88,7 @@ static void ctr_weather_swap(int wide)
         unsigned start=ctr_sheet_first[i];
         if (start+4<=g_hw.geom.n_verts) ctr_extend_sheet(g_hw.geom.verts+start);
     }
+    if (wide && bw_overlay_is_loaded(65)) ctr_extend_sunlight(&g_hw.geom);
     ctr_sheet_count=0;
 }
 #endif

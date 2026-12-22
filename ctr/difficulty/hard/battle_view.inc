@@ -91,7 +91,7 @@ static void fill_mon(AiMon *a, BattleMon *m)
     fill_turn_state(a, m);
 }
 
-/* Never query opposing Pokémon's IVs or friendship. These extra lookups
+/* Never query an opposing battler's IVs or friendship. These extra lookups
  * are useful only for members of our own team with the corresponding move. */
 static void fill_friend(AiMon *a, BattleMon *m)
 {
