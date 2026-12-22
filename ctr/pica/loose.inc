@@ -9,14 +9,18 @@
  * corners never failed, and neither did a pause around the draw. Clearing
  * the vertex cache first did not help.
  *
- * These draws are few and small, so copy their corners. The space behind
+ * Battle effects can issue dozens of tiny ordered draws in succession.
+ * Both console models have hung during such moves, even with extra
+ * primitive writes on the Old 3DS. Keep battles on the shared indices.
+ *
+ * For field shadows, copy the corners in order. The space behind
  * the index list is theirs alone: cells kept from an earlier frame may
  * still rely on any ordinary slot. */
 enum { LOOSE_CORNERS=512, LOOSE_DRAWS=64, LOOSE_COUNT=96,
        LOOSE_START=PICA_CORNERS*sizeof(PicaVertex)+PICA_VERTICES*sizeof(u16) };
 static struct {
-    unsigned n;
-    u16 batch[LOOSE_DRAWS],slot[LOOSE_DRAWS];
+    unsigned battle,n;
+    u16 batch[LOOSE_DRAWS],last[LOOSE_DRAWS],slot[LOOSE_DRAWS],count[LOOSE_DRAWS];
 } loose;
 static void flush_range(void *base, unsigned start, unsigned end);
 _Static_assert(!(LOOSE_START%32), "loose corners start on a cache line");
@@ -25,20 +29,35 @@ _Static_assert(!(LOOSE_START%32), "loose corners start on a cache line");
 static void loose_prepare(void)
 {
     loose.n=0;
-    if (!indices || !scene.indices || scene.packed) return;
+    if (loose.battle || battle_prefix.active || !indices || !scene.indices || scene.packed) return;
     const unsigned size=pica_stride(),first=(LOOSE_START+size-1)/size;
     const unsigned end=(LOOSE_START+LOOSE_CORNERS*sizeof(PicaVertex))/size;
     u8 *const base=(u8 *)vertices;
-    unsigned at=first,pose=0;
-    for (unsigned i=0;i<scene.n && loose.n<LOOSE_DRAWS;++i) {
+    unsigned at=first,pose=0,next=0,copied=0;
+    int previous_plain=0;
+    for (unsigned i=0;i<scene.n && copied<LOOSE_DRAWS;++i) {
         const PicaBatch *b=scene.batch+i;
+        const int fixed=next<rigid.draws && rigid.batch[next]==i;
+        next+=fixed;
         /* A skinned corner also selects its bones. Leave those alone. */
         if (pose<skin.draws && skin.draw[pose].batch==i) { ++pose; continue; }
         if (((b->attr>>16)&31)==31 || !b->count || b->count>LOOSE_COUNT || b->count>end-at) continue;
         for (unsigned k=0;k<b->count;++k)
             memcpy(base+(at+k)*size,base+indices[b->first+k]*size,size);
-        loose.batch[loose.n]=i;
-        loose.slot[loose.n++]=at;
+        /* Leave scene and the stereo state plan intact. Only skip a batch
+         * in draw_view if it has no uniform transition of its own. */
+        const int plain=!fixed && b->count%3==0;
+        if (plain && previous_plain && loose.last[loose.n-1]+1u==i &&
+            battle_same_surface(b-1,b)) {
+            loose.count[loose.n-1]+=b->count;
+        } else {
+            loose.batch[loose.n]=i;
+            loose.slot[loose.n]=at;
+            loose.count[loose.n++]=b->count;
+        }
+        loose.last[loose.n-1]=i;
+        previous_plain=plain;
+        ++copied;
         at+=b->count;
     }
     flush_range(vertices,first*size,at*size);

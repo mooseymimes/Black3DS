@@ -7,6 +7,7 @@
 #include "system/summit.h"
 #include "system/tempo.h"
 extern void C3Di_RenderQueueWaitDone(void) __attribute__((weak));
+extern int bw_overlay_is_loaded(unsigned id);
 #include "telemetry.h"
 enum { CACHE_SIZE = 384 };
 typedef struct {
@@ -125,6 +126,7 @@ static struct {
 } rigid;
 
 #include "object_state.inc"
+#include "battle_stage.inc"
 #include "loose.inc"
 
 static int pica_mesh_enabled(void)
@@ -270,7 +272,6 @@ static int pica_init(void)
     return 1;
 }
 
-#include "battle_stage.inc"
 static unsigned field_clear_saved,mono_displays,mono_points,rigid_flushes,rigid_merged;
 
 PicaVertex *pica_begin(unsigned w, unsigned clear, unsigned alpha, int stereo)
@@ -280,6 +281,9 @@ PicaVertex *pica_begin(unsigned w, unsigned clear, unsigned alpha, int stereo)
 #endif
     { extern void gx_lcd_settle(void); gx_lcd_settle(); }
     battle_discard_list();
+    /* Latch the battle at staging time, even when a move hides every
+     * actor and there is no battle vertex prefix to reuse. */
+    loose.battle=bw_overlay_is_loaded(93) && bw_overlay_is_loaded(94);
     skin.draws=skin.matrices=skin.vertices=skin.indices=0;
     object.draws=0;
     rigid.draws=rigid.scrolling=0;
@@ -768,9 +772,15 @@ bind_diffuse:
             C3D_TexSetWrap(last,pica_wrap(b->wrap),pica_wrap(b->wrap>>1));
             C3D_TexBind(0,last);
         }
-        if (next_loose<loose.n && loose.batch[next_loose]==i)
-            C3D_DrawArrays(GPU_TRIANGLES,loose.slot[next_loose++],b->count);
-        else if (scene.indices)
+        if (next_loose<loose.n && loose.batch[next_loose]==i) {
+            C3D_DrawArrays(GPU_TRIANGLES,loose.slot[next_loose],loose.count[next_loose]);
+            /* Separate the remaining ordered field draws as a precaution.
+             * The two primitive writes alone did not prevent battle hangs. */
+            GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG,8,0);
+            GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG,8,0);
+            GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH,1);
+            i=loose.last[next_loose++];
+        } else if (scene.indices)
             C3D_DrawElements(GPU_TRIANGLES,b->count,C3D_UNSIGNED_SHORT,indices+b->first);
         else
             C3D_DrawArrays(GPU_TRIANGLES,b->first,b->count);

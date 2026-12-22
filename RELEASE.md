@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.0-rc.10
+
+**Fixed**
+
+- The game could freeze during battle moves with lots of effects, such as Superpower. This happened on both the Old and New 3DS and was a bug in rc.9. Its fix for flickering shadows sent some battle effects to the graphics chip as dozens of tiny draws in a row, which could lock it up. Battles now draw their effects the way they did before rc.9.
+
+**Good to know**
+
+- If you're on rc.9, please update.
+- This fix was checked on an Old and a New 3DS, with long battles and big moves. The shadow fix from rc.9 still works outside battles.
+
 ## v0.1.0-rc.9
 
 **Fixed**
