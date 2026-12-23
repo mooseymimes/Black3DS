@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.1.0-rc.11
+
+**Fixed**
+
+- The game could quit to the Homebrew Launcher after you lost a battle and blacked out. Every music change asked for a new 512 KB block of memory, and when memory was nearly full there was no room for one. The port now keeps that block and uses it again.
+
+**Changed**
+
+- The game has about 11 MB more free memory. The port set aside 16 MB for the DS's own memory, as much as a DSi has, but this game runs in DS mode and only uses a small part of it. The rest now goes to the game. It takes slightly less memory from the console than before.
+- With a `timings` file, `boot.log` now also shows how much memory the console has left.
+
+**Good to know**
+
+- Checked on an Old 3DS, including losing a battle and playing on afterwards. On a New 3DS it has only been checked in an emulator so far.
+
 ## v0.1.0-rc.10
 
 **Fixed**

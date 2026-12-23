@@ -110,6 +110,23 @@ static void link_close(void)
     socket_mem = NULL;
 }
 
+/* What the console could still give this program, beyond both heaps. */
+static unsigned long ctr_spare_kib(void)
+{
+    Handle limits;
+    s64 most = 0, used = 0;
+    ResourceLimitType kind = RESLIMIT_COMMIT;
+    s64 spare = osGetMemRegionFree(MEMREGION_APPLICATION);
+    if (R_SUCCEEDED(svcGetResourceLimit(&limits, CUR_PROCESS_HANDLE))) {
+        if (R_SUCCEEDED(svcGetResourceLimitLimitValues(&most, limits, &kind, 1)) &&
+            R_SUCCEEDED(svcGetResourceLimitCurrentValues(&used, limits, &kind, 1)) &&
+            most - used < spare)
+            spare = most - used;
+        svcCloseHandle(limits);
+    }
+    return spare > 0 ? (unsigned long)(spare / 1024) : 0;
+}
+
 static void link_open(void)
 {
     if (!__3dslink_host.s_addr) return;
@@ -135,8 +152,8 @@ static void link_open(void)
         bool newer = false;
         APT_CheckNew3DS(&newer);
         char line[180];
-        snprintf(line, sizeof line, "CTR Black3DS profiling, New3DS %d, heap %lu KiB, linear %lu KiB, target field 30 fps, battle 60 fps\n",
-                 newer, (unsigned long)envGetHeapSize()/1024, (unsigned long)envGetLinearHeapSize()/1024);
+        snprintf(line, sizeof line, "CTR Black3DS profiling, New3DS %d, heap %lu KiB, linear %lu KiB, spare %lu KiB, target field 30 fps, battle 60 fps\n",
+                 newer, (unsigned long)envGetHeapSize()/1024, (unsigned long)envGetLinearHeapSize()/1024, ctr_spare_kib());
         stream_line(line);
     }
 }

@@ -34,3 +34,9 @@ anchor = "    /* Linear: the reverse direction is for the rare place the game ke
 patch("sdk/dsmem.c", anchor, """    if (!ctr_io_alias && h - (uintptr_t)g_io_lo < BW_DS_IO_SIZE)
         return BW_DS_IO_BASE + (u32)(h - (uintptr_t)g_io_lo);
 """ + anchor)
+
+# The boot asks for a piece in every 64 KiB of 16 MiB, so that the game's
+# heaps can walk on from one translated address. They end below 0x02400000.
+# Asking for the rest would back 11 MiB nobody uses (system/host_vm.c).
+patch("demo/eidos_boot.c", "    for (addr = 0x02000000u; addr < 0x03000000u; addr += 0x10000u) {",
+      "    for (addr = 0x02000000u; addr < 0x02400000u; addr += 0x10000u) {")

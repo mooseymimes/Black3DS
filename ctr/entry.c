@@ -36,7 +36,9 @@ static bool route_fixture(void)
 u32 __stacksize__ = 1024 * 1024;
 /* Supplying only the linear size made libctru request a 0x063b9000
  * normal heap on a New 3DS. The kernel rejected it before main(). */
-u32 __ctru_heap_size = 36 * 1024 * 1024;
+/* system/host_vm.c takes about 4.7 MiB beside this for the DS's main RAM.
+ * Together they stay under the 36 MiB both consoles have always granted. */
+u32 __ctru_heap_size = 31 * 1024 * 1024;
 u32 __ctru_linear_heap_size = 8 * 1024 * 1024;
 #include "pica/render.inc"
 #include "present/gx/lcd.inc"
@@ -93,8 +95,8 @@ int main(void)
         return startup_error("Cannot write boot.log.\nCheck the SD card.");
     }
     if (ctr_sd_log) setvbuf(stderr, NULL, _IONBF, 0);
-    fprintf(stderr, "Black3DS heap=%lu KiB linear=%lu KiB\n",
-            envGetHeapSize()/1024, envGetLinearHeapSize()/1024);
+    fprintf(stderr, "Black3DS heap=%lu KiB linear=%lu KiB spare=%lu KiB\n",
+            envGetHeapSize()/1024, envGetLinearHeapSize()/1024, ctr_spare_kib());
     mkdir(PROFILE "/saves", 0777);
 #ifdef CTR_CARDS
     /* Finish an interrupted publication before the game opens the chip. */

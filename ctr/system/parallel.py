@@ -161,7 +161,7 @@ BwThread *ctr_compositor_start(void (*fn)(void *), int *shared)
     BwThread *t = NULL;
     if (R_SUCCEEDED(APT_CheckNew3DS(&newer)) &&
         access("serial2d", F_OK) != 0) {
-        t = malloc(sizeof(*t));
+        t = calloc(1, sizeof(*t));
         if (t) {
             Result rc = newer ? 0 : APT_SetAppCpuTimeLimit(30);
             t->thread = NULL;
