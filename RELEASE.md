@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.0-rc.12
+
+**Fixed**
+
+- The build could fail near the end with "ninja: build stopped". The README didn't say which version of Aletheia to use, and `build.sh` accepted one with source files that don't compile. The README now names the exact version and shows how to get it, and `build.sh --check` stops right away if you have a different one.
+
+**Changed**
+
+- The build now uses Aletheia at commit `73a8e19a31751ae08141787e8a3be208fc60cce2`. **If you built an earlier release, you need to update your Aletheia folder.** The [build steps](README.md#building) show how.
+
+**Good to know**
+
+- The game plays the same as rc.11. If you already have rc.11 running, you don't need to rebuild.
+- Checked on a New 3DS, including battles, saving and loading. On an Old 3DS this version has only been checked in an emulator so far.
+- Saves from rc.11 work in this version, and the other way round.
+
 ## v0.1.0-rc.11
 
 **Fixed**

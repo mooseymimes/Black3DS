@@ -7,6 +7,15 @@ TABLE = 0x0217062C
 BASE = 0x02155160
 COUNT = 609
 
+# Aletheia renamed these handlers after the pinned Eidos listed them.
+RENAMED = {
+    "SCRIPT_WORK_CmdSetProcAction": "SCRIPT_WORK_CmdSetPendingScript",
+    "SCRCMD_SAVEANIME_Start": "SCRCMD_StartDiveWarp",
+    "SYMBOL_MAP_ScrCmdSetSubscreenMode": "SYMBOL_MAP_ScrCmdChangeWeather",
+    "SCRCMD_StartFld3dCiByVar": "SCRCMD_StartFld3dCiPartyPoke",
+    "SCRCMD_RunFld3dCiMain": "SCRCMD_StartFld3dCiObjFlyAway",
+}
+
 
 def field_commands(build):
     data = (build / "assets/overlays_dec/y9_0010.bin").read_bytes()
@@ -27,7 +36,7 @@ def patch(src, build):
     for line in (tools / "scene_cmds.tsv").read_text().splitlines():
         if line.startswith("c\t"):
             _, op, name, *_ = line.split("\t")
-            names[int(op)] = name
+            names[int(op)] = RENAMED.get(name, name)
     symbols = set()
     for line in (root / "layout/function_addrs.tsv").read_text().splitlines()[1:]:
         region, addr, name, isa, *_ = line.split("\t")

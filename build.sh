@@ -22,6 +22,7 @@ if command -v python3 >/dev/null; then
     python3 -c 'import sys; sys.exit(sys.version_info < (3,11))' || problem 'Use Python 3.11 or newer.'
 fi
 rev=f2ba5cfb1bd21a5ce98f2402139f8d1ed05c7ccd
+aletheia_rev=73a8e19a31751ae08141787e8a3be208fc60cce2
 eidos=${EIDOS_SOURCE:-../eidos}
 aletheia=${ALETHEIA_SOURCE:-../aletheia-main}
 [[ -f "${BLACK_ROM:-}" ]] || problem 'Set BLACK_ROM to your English IRBO cartridge dump.'
@@ -34,11 +35,27 @@ BLACK_ROM=$(realpath "$BLACK_ROM")
 export BLACK_ROM
 eidos=$(realpath "$eidos")
 aletheia=$(realpath "$aletheia")
-python3 - "$BLACK_ROM" "$aletheia" <<'PY'
+python3 - "$BLACK_ROM" "$aletheia" "$aletheia_rev" <<'PY'
 import hashlib, pathlib, sys
-layout = pathlib.Path(sys.argv[2]) / "layout/function_addrs.tsv"
-if hashlib.sha256(layout.read_bytes()).hexdigest() != "7b887cf017f862cc2841288deeebbf2b00403d04c5d5f6d3d4aaf7fa93697727":
-    print("Warning: Aletheia layout differs from the tested version. Build hooks may differ.", file=sys.stderr)
+# The folder may not be a Git checkout, so check its contents. The layout file
+# isn't enough: some versions have a good one but source that doesn't compile.
+tested = {
+    "layout/function_addrs.tsv":
+        "ea8e7c5856f474e62b1e2ef11a962e2bb66d3caa338a600f664e4d5cc97b5df8",
+    "src/game/arm9/card_backup.c":
+        "c0bbc3a47adf618496838aee59544b484929b080519883428672e933987da1e9",
+    "src/game/arm9/card_rom.c":
+        "de119257bc891e700c43c70eafd23602ff1104a14fa85425acfa32c66f78c706",
+    "src/game/arm9/std_sprintf.c":
+        "e7309ff955af5fe1e5a8162ead81741d8085a92426f50a37e9455370bb006930",
+    "src/game/arm9_autoload0_ITCM/os_reset.c":
+        "55fe894f4270db4578e2967be1766e2cad230ca1f46b1aaa6613e6b92ebb5435",
+}
+for name, digest in tested.items():
+    path = pathlib.Path(sys.argv[2]) / name
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        sys.exit(f"Black3DS: This Aletheia version doesn't work ({name} differs).\n"
+                 f"Set ALETHEIA_SOURCE to commit {sys.argv[3]}. See README.md.")
 h = hashlib.sha1()
 with pathlib.Path(sys.argv[1]).open("rb") as f:
     for chunk in iter(lambda: f.read(1024*1024), b""):

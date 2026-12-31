@@ -45,7 +45,15 @@ You also need the [devkitPro](https://devkitpro.org/wiki/Getting_Started) 3DS to
 | --- | --- |
 | `BLACK_ROM` | Your own unmodified dump of the English version. SHA-1 `26ad0b9967aa279c4a266ee69f52b9b2332399a5` |
 | `EIDOS_SOURCE` | A Git checkout of Eidos that contains commit `f2ba5cfb1bd21a5ce98f2402139f8d1ed05c7ccd` |
-| `ALETHEIA_SOURCE` | An Aletheia source folder with `src`, `layout`, `tools` and `LICENSE`. The version used here has a `layout/function_addrs.tsv` with SHA-256 `7b887cf017f862cc2841288deeebbf2b00403d04c5d5f6d3d4aaf7fa93697727` |
+| `ALETHEIA_SOURCE` | The source of [Aletheia](https://github.com/Project-Holon/aletheia) at commit `73a8e19a31751ae08141787e8a3be208fc60cce2`. Other versions don't work |
+
+To get that version of Aletheia:
+
+```bash
+git clone https://github.com/Project-Holon/aletheia "$HOME/src/aletheia-main"
+cd "$HOME/src/aletheia-main"
+git checkout 73a8e19a31751ae08141787e8a3be208fc60cce2
+```
 
 Then, from this folder:
 
@@ -57,7 +65,7 @@ bash build.sh --check
 bash build.sh
 ```
 
-`--check` tells you if anything is missing without building. The build works offline.
+`--check` tells you if anything is missing or the wrong version, without building. The build works offline.
 
 Output goes to a new folder in `~/black3ds-private`, and the script prints the path of the finished `Black3DS-Cards-SD.zip`. That zip contains game data, so don't share it.
 
